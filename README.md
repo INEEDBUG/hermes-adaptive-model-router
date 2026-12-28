@@ -4,6 +4,8 @@
 
 **Compare model recommendations with what Hermes Agent actually runs.** A status check and a multi-file bug investigation may call for different models. In shadow mode the plugin records each recommendation while your configured model continues to answer.
 
+![The active model receives the request. A separate redacted sample informs a recommendation without switching models.](docs/images/overview.svg)
+
 Built and tested against **Hermes Agent v0.21.5**. Automatic provider switching is still in the design stage.
 
 > **Data sharing** · The setup below starts a fresh install with collection off. The public platform allowlist is empty. Enabling shadow collection sends a redacted, truncated fragment of each eligible message to **TypeSafe JEV**.
