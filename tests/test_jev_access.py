@@ -34,11 +34,14 @@ class AccessTests(unittest.TestCase):
         self.enterContext(patch.object(config, 'LOG_DIR', tmp / 'logs'))
         self.enterContext(patch.object(client, '_open', side_effect=AssertionError('no network')))
         self.addCleanup(shadow._access_blocked.clear)
-        self.body = b'{"detail":"Your organization has been deactivated. private-test-sentinel"}'
+        self.body = b'{"detail":{"message":"Your organization has been deactivated. private-test-sentinel"}}'
 
     def test_reasons_are_bounded_and_no_body_is_retained(self):
         for body, code, reason in (
             (self.body, 403, client.ORG_DISABLED),
+            (b'{"detail":"Organization deactivated."}', 403, client.ORG_DISABLED),
+            (b'{"detail":{"message":"Forbidden","extra":"organization deactivated"}}', 403, 'http_403'),
+            (b'{"detail":{"message":null}}', 403, 'http_403'),
             (b'{"detail":"organization_deactivated"}', 403, client.ORG_DISABLED),
             (self.body, 401, 'http_401'), (b'{"detail":"Forbidden"}', 403, 'http_403'),
             (b'{"detail":"Organization not deactivated"}', 403, 'http_403'),

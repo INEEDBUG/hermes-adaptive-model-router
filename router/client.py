@@ -40,6 +40,8 @@ def http_error_code(exc: urllib.error.HTTPError) -> str:
     except (ValueError, OSError, RecursionError, http.client.HTTPException):
         return fallback
     detail = payload.get('detail') if isinstance(payload, dict) else None
+    if isinstance(detail, dict):
+        detail = detail.get('message')
     if isinstance(detail, str):
         words = re.findall('[a-z]+', detail.lower())
         if 'organization' in words and 'deactivated' in words and 'not' not in words:
