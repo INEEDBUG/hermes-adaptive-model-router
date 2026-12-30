@@ -26,7 +26,7 @@ and the two conditions are evaluated structurally, before any dossier work::
     turn_origin  == "user"                    (gate 2, authoritative)
 
 ``turn_origin`` is supplied by the gateway (see
-``patches/hermes-v0.21.5-turn-origin.patch``); it is never inferred from message text here.
+the matching patch under ``patches/``); it is never inferred from message text here.
 An internal notification, a background review fork, a compaction continuation, a subagent,
 a cron or a CLI turn is rejected — as is a payload with no ``turn_origin`` at all, which is
 what happens when the integration patch is absent (after a Hermes upgrade, for instance).
@@ -181,6 +181,8 @@ def _on_pre_api_request(**kwargs):
             return None
         # --- end boundary -------------------------------------------------------------
 
+        if shadow.access_blocked():
+            return None
         user_message = kwargs.get('user_message')
         if not isinstance(user_message, str) or not user_message.strip():
             return None

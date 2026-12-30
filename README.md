@@ -6,7 +6,7 @@
 
 ![The active model receives the request. A separate redacted sample informs a recommendation without switching models.](docs/images/overview.svg)
 
-Built and tested against **Hermes Agent v0.21.5**. Automatic provider switching is still in the design stage.
+Version-specific integration patches are available for **Hermes Agent v1.1.2** (`d8778557`) and legacy **v0.21.5**. Automatic model switching remains disabled.
 
 > **Data sharing** · The setup below starts a fresh install with collection off. The public platform allowlist is empty. Enabling shadow collection sends a redacted, truncated fragment of each eligible message to **TypeSafe JEV**.
 
@@ -14,7 +14,7 @@ Built and tested against **Hermes Agent v0.21.5**. Automatic provider switching 
 
 | A turn reaches the gateway | What the plugin does |
 | --- | --- |
-| A person sends a message on an allowed platform | Checks the turn’s origin and, if the turn passes the privacy checks, queues one routing observation. |
+| A person sends an eligible message on an allowed platform | Checks the turn’s origin and, if the turn passes the privacy checks, queues one routing observation. On v1.1.2 only verified live Feishu messages qualify. |
 | A subagent, notification, background review, or continuation uses the same platform | Rejects the turn before constructing a dossier. Missing or unknown origins also fail this check. |
 | JEV times out, returns an error, or the queue is full | Drops the decision or sample. The gateway continues executing the turn. |
 
@@ -35,19 +35,24 @@ To see what is recorded, open the [synthetic shadow record](examples/shadow-reco
 
 ## Enable shadow collection
 
-Keep the router off until the version-pinned provenance patch passes its source check and you have chosen which platforms can send sanitized turn fragments to JEV. Use a Hermes Agent v0.21.5 Git checkout and run these commands from the router repository root. For an existing production deployment, follow the [controlled convergence runbook](docs/controlled-production-convergence.md).
+Keep collection off until the source check passes. Run these commands from the router repository root. For an existing deployment, see the [controlled convergence runbook](docs/controlled-production-convergence.md).
 
-1. **Verify turn provenance.** Set `hermes_root` to your Hermes checkout. If the patch is already applied, run only the final check. Otherwise, inspect the [minimal upstream patch](patches/hermes-v0.21.5-turn-origin.patch). The published patch is missing the hunk header for its new `agent/turn_origin.py` file. The commands below only check the patch and the source tree. They do not apply changes. If your checkout lacks the complete integration, stop here and keep the router off.
+1. **Verify turn provenance.** For v1.1.2 (`d8778557`), use the [v1.1.2 patch](patches/hermes-v1.1.2-turn-origin.patch). If it is already applied, run only the final check.
 
    ```bash
    hermes_root=/path/to/hermes-agent
-   patch_file="$PWD/patches/hermes-v0.21.5-turn-origin.patch"
+   patch_file="$PWD/patches/hermes-v1.1.2-turn-origin.patch"
 
-   (cd "$hermes_root" && patch --dry-run -p1) < "$patch_file"
+   (cd "$hermes_root" && patch --dry-run --batch -N -p1) < "$patch_file" &&
+   (cd "$hermes_root" && patch --batch -N -p1) < "$patch_file" &&
    python3 tools/check_turn_origin_patch.py --hermes-root "$hermes_root"
    ```
 
-   Exit `0` confirms the integration. If the check exits `3`, keep the router off and resolve the source mismatch before continuing. Repeat the check after upgrading Hermes.
+   The checker identifies v1.1.2 by the install stamp (`install-stamp.json`) or Git commit. The official tag’s `pyproject.toml` still reports `1.0.6`. Exit `0` confirms the source integration. On exit `3`, keep collection off and resolve the mismatch. Repeat the check after upgrading Hermes.
+
+   The [v0.21.5 patch](patches/hermes-v0.21.5-turn-origin.patch) remains available for legacy installations. Its published diff omits the hunk header for the new `agent/turn_origin.py` file. Use the source checker to confirm a complete integration before enabling collection.
+
+   On v1.1.2, only a verified live Feishu `im.message.receive_v1` event from a human sender can receive `turn_origin == "user"`. CLI, replayed, batched, and automated turns are rejected before any routing dossier is built.
 
 2. **Install the plugin.** Set `HERMES_HOME` to the home used by the target gateway. Review the dry run before installing.
 
@@ -60,14 +65,20 @@ Keep the router off until the version-pinned provenance patch passes its source 
 
    The [installer](tools/install_plugin.sh) copies the plugin, adds `JEV_ROUTER_ROOT` if missing, and uses the `hermes` CLI on `PATH` to merge `jev-shadow-router` into `plugins.enabled`. It backs up existing `.env` and `config.yaml` before changing them and stops if the relevant backup fails. The example passes `--state-mode off` explicitly because the installer otherwise initializes new state files in `shadow`. On reinstall, the installer preserves existing `mode.json` and `KILL` files byte-for-byte. Check the existing runtime mode before restarting.
 
-3. **Configure and start.** Configure the target gateway’s environment or `.env` using the [synthetic config template](examples/config.example.env). Supply `TYPESAFE_API_KEY`, allow only the intended human-message platforms in `JEV_ALLOWED_PLATFORMS` (for example, `feishu`), and list only deployment-verified routes in `JEV_AVAILABLE_ROUTES`. Restart the gateway to load the plugin and environment. Then preview and enable collection.
+3. **Configure and start shadow collection.** Follow the [config template](examples/config.example.env) for the target gateway’s environment or `.env`. Set `TYPESAFE_API_KEY` and list only verified routes in `JEV_AVAILABLE_ROUTES`. For v1.1.2, set `JEV_ALLOWED_PLATFORMS=feishu` if Feishu messages are approved for collection. [Check JEV access](#check-jev-access) while collection is off. Once the check passes, restart the gateway to load the plugin and configuration, then preview and enable shadow collection.
 
    ```bash
    python3 tools/init_state.py --dry-run
    python3 tools/init_state.py
    ```
 
-   Send a test message from an allowed platform and inspect the shadow telemetry under `$HERMES_HOME/logs/router` or your configured `JEV_LOG_DIR`. To summarize it, run `python3 tools/shadow_stats.py`.
+   On v1.1.2, send a live Feishu message from a person and inspect the shadow telemetry under `$HERMES_HOME/logs/router` or your configured `JEV_LOG_DIR`. To summarize it, run `python3 tools/shadow_stats.py`.
+
+### Check JEV access
+
+Run `python3 tools/check_jev_access.py` to query TypeSafe’s model list. To test routing access as well, run `python3 tools/check_jev_access.py --synthetic`. This adds one fixed synthetic request and may use credits. You can run either check with real-message collection off.
+
+If the check reports `http_403_organization_deactivated`, keep collection off. Retest routing access after TypeSafe restores the organization. Changing the model does not resolve this error. A shadow worker that receives this denial stops sending queued and future samples until the gateway restarts. It leaves the persisted collection setting unchanged.
 
 ### Runtime settings
 
@@ -104,6 +115,8 @@ The sentinel takes precedence over the state file and breaker. The initializer r
 [Architecture](docs/architecture.md) · [Privacy model](docs/privacy-model.md) · [Outcome signals](docs/privacy-safe-outcome-signals.md) · [Security policy](SECURITY.md)
 
 ## Production evidence
+
+The published observations below are historical v0.21.5 results.
 
 | Check | Published result |
 | --- | --- |

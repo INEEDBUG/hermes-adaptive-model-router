@@ -100,7 +100,7 @@ ALLOW_LIST = [
 
 SKIP_DIRS = {'.git', '__pycache__', '.venv', 'node_modules', '.mypy_cache', '.pytest_cache'}
 TEXT_SUFFIXES = {'.py', '.md', '.sh', '.yaml', '.yml', '.json', '.env', '.txt', '.cfg',
-                 '.toml', '.pem', ''}
+                 '.toml', '.pem', '.patch', ''}
 
 # Objects larger than this are not read; they are reported as unscanned instead of
 # being skipped quietly (see MAX_OBJECT_BYTES handling in main()).
@@ -135,7 +135,8 @@ def is_self_file(p: pathlib.Path) -> bool:
 
 def _self_relpath(root: pathlib.Path) -> str:
     try:
-        return str(SELF.relative_to(root.resolve()))
+        # git rev-parse <revision>:<path> requires slash-separated paths on Windows too.
+        return SELF.relative_to(root.resolve()).as_posix()
     except Exception:
         return SELF_RELPATH
 

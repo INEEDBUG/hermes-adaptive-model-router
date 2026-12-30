@@ -15,9 +15,10 @@ the agent turn that triggered it.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
-import pathlib
+import re
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +27,35 @@ from . import config
 
 BASE_URL = os.environ.get('TYPESAFE_BASE_URL', 'https://api.typesafe.ai')
 QUESTION_NAME = 'route'
+ORG_DISABLED = 'http_403_organization_deactivated'
+
+
+def http_error_code(exc: urllib.error.HTTPError) -> str:
+    """Classify only a known JSON denial. Never expose third-party response text."""
+    fallback = f'http_{exc.code}'
+    if exc.code != 403:
+        return fallback
+    try:
+        payload = json.loads(exc.read(8192))
+    except (ValueError, OSError, RecursionError, http.client.HTTPException):
+        return fallback
+    detail = payload.get('detail') if isinstance(payload, dict) else None
+    if isinstance(detail, str):
+        words = re.findall('[a-z]+', detail.lower())
+        if 'organization' in words and 'deactivated' in words and 'not' not in words:
+            return ORG_DISABLED
+    return fallback
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not forward the credential or a dossier to a redirect destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req, timeout):
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
 
 CRITERIA = {
     'deepseek_flash': (
@@ -73,7 +103,7 @@ def route(state, timeout: float = 3.0, model: str = None) -> dict:
         req.add_header('Authorization', 'Bearer ' + api_key())
         req.add_header('Content-Type', 'application/json')
         req.add_header('Accept', 'application/json')
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout=timeout) as r:
             payload = json.loads(r.read().decode('utf-8', 'replace'))
         out['latency_ms'] = int((time.time() - t0) * 1000)
         if not isinstance(payload, dict):
@@ -104,7 +134,8 @@ def route(state, timeout: float = 3.0, model: str = None) -> dict:
         return out
     except urllib.error.HTTPError as e:
         out['latency_ms'] = int((time.time() - t0) * 1000)
-        out['error'] = f'http_{e.code}'
+        with e:
+            out['error'] = http_error_code(e)
         return out
     except urllib.error.URLError as e:
         out['latency_ms'] = int((time.time() - t0) * 1000)
@@ -120,5 +151,5 @@ def models() -> list:
     """List the aliases advertised by the routing service (used for probing)."""
     req = urllib.request.Request(BASE_URL + '/v1/models')
     req.add_header('Authorization', 'Bearer ' + api_key())
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with _open(req, timeout=10) as r:
         return json.loads(r.read().decode()).get('models', [])

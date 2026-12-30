@@ -5,10 +5,8 @@
 
 Checks, in order:
 
-1. the installed ``hermes_agent`` version still matches the version this integration was
-   built and tested against;
-2. every hunk of ``patches/hermes-v0.21.5-turn-origin.patch`` is present in the tree (each
-   one is identified by a marker string it introduces, not by a line number);
+1. identify the target from the inspected tree, never the checker's Python environment;
+2. check the corresponding core integration (all patched hunks for 1.1.2);
 3. the plugin still requires ``platform in JEV_ALLOWED_PLATFORMS`` **and**
    ``turn_origin == 'user'``;
 4. behaviour, offline: a payload with no ``turn_origin``, and a payload whose origin is not
@@ -29,21 +27,22 @@ directory and stubs, so no routing service is contacted and no gateway is touche
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as md
+import re
+import subprocess
 import importlib.util
 import json
 import os
 import pathlib
 import sys
 import tempfile
-import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TARGET_VERSION = '0.21.5'
-PATCHES = (ROOT / 'patches' / 'hermes-v0.21.5-turn-origin.patch',)
+V112_COMMIT = 'd8778557d325ba4ad5c7da02ec9717c7e7b72e66'
+PATCHES = {version: ROOT / 'patches' / f'hermes-v{version}-turn-origin.patch'
+           for version in ('0.21.5', '1.1.2')}
 
 # (relative path, marker introduced by the patch)
-CORE_MARKERS = (
+LEGACY_MARKERS = (
     ('agent/turn_origin.py', 'def current(agent)'),
     ('agent/turn_origin.py', 'ORIGINS = ('),
     ('agent/conversation_loop.py', 'turn_origin'),
@@ -62,34 +61,67 @@ problems: list[str] = []
 notes: list[str] = []
 
 
-def check_version(hermes_root: pathlib.Path) -> None:
-    version = None
-    try:
-        version = md.version('hermes_agent')
-    except Exception:
-        for candidate in (hermes_root / 'hermes_constants.py', hermes_root / 'pyproject.toml'):
-            if candidate.exists():
-                text = candidate.read_text(errors='replace')
-                for token in text.split('"')[1:]:
-                    if token[:1].isdigit() and token.count('.') == 2:
-                        version = token
-                        break
-            if version:
-                break
-    if not version:
-        notes.append(f'hermes_agent version not detectable from {hermes_root} '
-                     f'(expected target {TARGET_VERSION}); markers were still checked')
-        return
-    if version != TARGET_VERSION:
-        problems.append(f'hermes_agent {version} != the version this integration targets '
-                        f'({TARGET_VERSION}): re-verify the patch against the new upstream before '
-                        f'raw use')
-    else:
-        notes.append(f'hermes_agent version {version} matches the target')
+def tree_version(root: pathlib.Path) -> str | None:
+    # v1.1.2 still ships pyproject.toml and dist-info reporting 1.0.6.
+    stamp = root / 'install-stamp.json'
+    if stamp.is_file():
+        data = json.loads(stamp.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return None
+        if data.get('baseVersion') == '1.1.2' and data.get('commit') == V112_COMMIT:
+            return '1.1.2'
+        return '0.21.5' if data.get('baseVersion') == '0.21.5' else None
+    if (root / '.git').exists():
+        rev = subprocess.run(['git', 'rev-parse', '--verify', 'HEAD'], cwd=root,
+                             capture_output=True, text=True, timeout=10)
+        if rev.returncode == 0 and rev.stdout.strip() == V112_COMMIT:
+            return '1.1.2'
+    project = root / 'pyproject.toml'
+    if project.is_file():
+        import tomllib
+        if tomllib.loads(project.read_text(encoding='utf-8')).get('project', {}).get('version') == '0.21.5':
+            return '0.21.5'
+    return None
+
+
+def check_112_hunks(root: pathlib.Path, patch: pathlib.Path) -> None:
+    """Check the patched side including context and order. No git executable needed on Docker."""
+    sections = re.split(r'^diff --git .*$', patch.read_text(encoding='utf-8'), flags=re.M)[1:]
+    paths = set()
+    for section in sections:
+        name = re.search(r'^\+\+\+ b/([a-z_]+/[a-z_]+\.py)$', section, flags=re.M)
+        hunks = re.split(r'^@@ .*$', section, flags=re.M)[1:]
+        if not name or not hunks:
+            problems.append('invalid or incomplete v1.1.2 patch')
+            continue
+        rel = name.group(1)
+        paths.add(rel)
+        text = (root / rel).read_text(encoding='utf-8')
+        start = 0
+        for i, hunk in enumerate(hunks, 1):
+            expected = '\n'.join(line[1:] for line in hunk.splitlines()[1:] if not line.startswith('-'))
+            idx = text.find(expected, start)
+            if not expected or idx < 0:
+                problems.append(f'{rel}: patched hunk {i} absent or modified')
+            start = idx + len(expected)
+    if paths != {rel for rel, _ in LEGACY_MARKERS} | {'gateway/session_authority.py'}:
+        problems.append('incomplete v1.1.2 patch file set')
 
 
 def check_core(hermes_root: pathlib.Path) -> None:
-    for rel, marker in CORE_MARKERS:
+    version = tree_version(hermes_root)
+    if version not in PATCHES:
+        problems.append('unknown or unsupported Hermes revision; expected v0.21.5 or pinned v1.1.2')
+        return
+    patch = PATCHES[version]
+    notes.append(f'Hermes {version} / {patch.name}')
+    if not patch.is_file():
+        problems.append(f'missing patch {patch.name}')
+        return
+    if version == '1.1.2':
+        check_112_hunks(hermes_root, patch)
+        return
+    for rel, marker in LEGACY_MARKERS:
         path = hermes_root / rel
         if not path.exists():
             problems.append(f'missing core file {rel}')
@@ -111,12 +143,17 @@ def check_plugin() -> None:
 
 def check_behaviour() -> None:
     """Offline proof of the fail-closed contract, with the routing service replaced by a stub."""
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix='turn-origin-check-'))
+    with tempfile.TemporaryDirectory(prefix='turn-origin-check-') as tmp:
+        _probe(pathlib.Path(tmp))
+
+
+def _probe(tmp):
     state_dir = tmp / 'state'
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / 'mode.json').write_text(json.dumps({'mode': 'shadow'}))
     os.environ.update({'JEV_LOG_DIR': str(tmp / 'logs'), 'JEV_STATE_DIR': str(state_dir),
                        'HERMES_HOME': str(tmp / 'home'), 'HERMES_ENV_PATH': str(tmp / 'home' / '.env'),
+                       'JEV_ROUTER_ROOT': str(ROOT), 'JEV_SKIP_COUNTER_PATH': str(tmp / 'skips.json'),
                        'ROUTER_MODE': 'shadow', 'JEV_ALLOWED_PLATFORMS': 'feishu'})
     os.environ.pop('JEV_AUTO_APPROVED', None)
     sys.path.insert(0, str(ROOT))
@@ -171,18 +208,15 @@ def main() -> int:
 
     print('turn_origin integration check')
     print(f'  hermes root : {hermes_root}')
-    print(f'  patch files : {", ".join(p.name for p in PATCHES if p.exists()) or "(none found)"}')
     if not hermes_root.exists():
         print('\n  RESULT: INCOMPLETE — the Hermes checkout was not found; pass --hermes-root, '
               'or set HERMES_ROOT.')
         print('  The router stays fail-closed while the integration cannot be verified.')
         return 3
-    for patch in PATCHES:
-        if not patch.exists():
-            problems.append(f'missing patch file {patch.relative_to(ROOT)}')
-
-    check_version(hermes_root)
-    check_core(hermes_root)
+    try:
+        check_core(hermes_root)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        problems.append(f'cannot verify Hermes tree ({type(exc).__name__})')
     check_plugin()
     check_behaviour()
 
@@ -194,7 +228,7 @@ def main() -> int:
             print(f'    - {problem}')
         print('\n  Required action: keep the router fail-closed/off until this is resolved —\n'
               '  uninstall/disable the plugin (hermes config: plugins.enabled) or set the mode to\n'
-              '  "off", re-apply patches/hermes-v0.21.5-turn-origin.patch, restart the gateway, and\n'
+              '  "off", apply the matching version-specific patch, restart the gateway, and\n'
               '  run this check again. A missing turn_origin must never be treated as "user".')
         return 3
     print('\n  RESULT: INTEGRATION INTACT (router may observe human turns only)')

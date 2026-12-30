@@ -1,0 +1,284 @@
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1840,6 +1840,8 @@
+     from tools.vision_tools_history_budget import native_turn_images
+     from tools.cronjob_turn_proposals import turn_job_proposals
+
++    from agent.turn_origin import turn_origin
++
+     preload_turn_completion_modules()
+     agent._hold_silence_reply = hold_silence_reply is True
+     begin_turn_steering(agent)
+@@ -1847,7 +1849,13 @@
+     agent._voice_review_reasoning = None
+     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
+     # it does not embed the same pixels a second time into the same request (#76411).
+-    with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_job_proposals(agent) as job_turn:
++    with (
++        turn_origin(agent, persist_user_display_kind=persist_user_display_kind, user_message=user_message),
++        native_turn_images(user_message),
++        observe_turn_completion(agent) as observation,
++        turn_token_scope(),
++        turn_job_proposals(agent) as job_turn,
++    ):
+         try:
+             result = job_turn.result = _run_conversation_turn(
+                 agent, user_message,
+diff --git a/agent/turn_api_request.py b/agent/turn_api_request.py
+--- a/agent/turn_api_request.py
++++ b/agent/turn_api_request.py
+@@ -76,6 +76,8 @@
+     try:
+         from hermes_cli.lifecycle import has_hook, invoke_hook as _invoke_hook
+         if has_hook("pre_api_request"):
++            from agent import turn_origin as _turn_origin
++
+             request_messages = api_kwargs.get("messages")
+             if not isinstance(request_messages, list):
+                 request_messages = api_kwargs.get("input")
+@@ -87,6 +89,7 @@
+             # prompt out of messages; pass it for observability.
+             _invoke_hook(
+                 "pre_api_request",
++                turn_origin=_turn_origin.current(agent),
+                 task_id=effective_task_id,
+                 turn_id=turn_id,
+                 api_request_id=api_request_id,
+diff --git a/agent/turn_origin.py b/agent/turn_origin.py
+new file mode 100644
+--- /dev/null
++++ b/agent/turn_origin.py
+@@ -0,0 +1,165 @@
++"""JEV's explicit origin for the turn-scoped API request hook."""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++from dataclasses import dataclass
++import logging
++
++logger = logging.getLogger(__name__)
++
++ORIGINS = (
++    "user",
++    "internal_notification",
++    "compaction_continuation",
++    "background_review",
++    "subagent",
++    "oneshot",
++    "cron",
++    "curator",
++    "api_server",
++    "unknown",
++)
++UNKNOWN = "unknown"
++_PLATFORM_ORIGINS = {
++    "subagent": "subagent",
++    "cron": "cron",
++    "curator": "curator",
++    "api_server": "api_server",
++}
++_HINT = ContextVar("jev_gateway_turn_origin_hint", default=None)
++_ACTIVE = ContextVar("jev_turn_origin", default=None)
++
++
++@dataclass(frozen=True)
++class FeishuReceipt:
++    message_id: str
++    chat_id: str
++    user_id: str
++
++
++def _normalized_event_identity(event):
++    try:
++        source = event.source
++        message_id, chat_id, user_id = event.message_id, source.chat_id, source.user_id
++        if (source.platform.value == "feishu" and source.is_bot is False
++                and event.internal is False and event.allow_gateway_control is True
++                and not event.inherit_channel_pin and not event.voice_consult
++                and event.turn_origin() is None and all((message_id, chat_id, user_id))):
++            return FeishuReceipt(str(message_id), str(chat_id), str(user_id))
++    except (AttributeError, TypeError, ValueError):
++        pass
++    return None
++
++
++def feishu_admission_receipt(event):
++    """Verify the official adapter's receive_v1 envelope while it still exists."""
++    identity = _normalized_event_identity(event)
++    if identity is None:
++        return None
++    try:
++        raw = event.raw_message
++        if getattr(getattr(raw, "header", None), "event_type", None) != "im.message.receive_v1":
++            return None
++        payload = raw.event
++        sender = payload.sender
++        sender_id = sender.sender_id
++        message = payload.message
++        if (sender.sender_type == "user"
++                and identity.user_id in (getattr(sender_id, "user_id", None), getattr(sender_id, "open_id", None))
++                and identity.chat_id == message.chat_id and identity.message_id == message.message_id):
++            return identity
++    except Exception:
++        logger.debug("JEV Feishu receipt could not be verified", exc_info=True)
++    return None
++
++
++def gateway_hint(event, *, inbound_message_id, display_kind, scheduled_heartbeat) -> str:
++    """Classify only this dispatch, before any turn rewrites or API assembly."""
++    try:
++        from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS
++
++        if (scheduled_heartbeat or display_kind in MACHINERY_DISPLAY_KINDS
++                or display_kind in PRODUCER_NOTICE_DISPLAY_KINDS
++                or (event is not None and (event.internal or event.inherit_channel_pin
++                                            or event.voice_consult or event.turn_origin() is not None))):
++            return "internal_notification"
++        if display_kind or not inbound_message_id or event is None:
++            return UNKNOWN
++        receipt = event._admission_raw
++        if not isinstance(receipt, FeishuReceipt):
++            receipt = feishu_admission_receipt(event)
++        if (receipt is not None and receipt.message_id == str(inbound_message_id)
++                and receipt == _normalized_event_identity(event)):
++            return "user"
++    except Exception:
++        logger.debug("JEV gateway turn origin could not be verified", exc_info=True)
++    return UNKNOWN
++
++
++@contextmanager
++def bind_gateway_hint(agent, origin):
++    token = _HINT.set((agent, origin))
++    try:
++        yield
++    finally:
++        _HINT.reset(token)
++
++
++def stamp(agent, origin: str) -> str:
++    """Persist a non-user origin for a dedicated agent such as a CLI one-shot."""
++    value = origin if origin in ORIGINS and origin != "user" else UNKNOWN
++    agent._jev_turn_origin_stamp = value
++    return value
++
++
++def _classify(agent, hint, display_kind, user_message) -> str:
++    from agent.oneshot_footprint import agent_is_oneshot
++    from session_rules.turns import is_compaction_summary_message, is_compression_continuation_marker
++
++    sticky = getattr(agent, "_turn_origin", None) or getattr(agent, "_jev_turn_origin_stamp", None)
++    if sticky:
++        return sticky if sticky in ORIGINS and sticky != "user" else UNKNOWN
++    platform = getattr(agent, "platform", None)
++    platform = getattr(platform, "value", platform)
++    platform_origin = _PLATFORM_ORIGINS.get(platform)
++    if platform_origin is not None:
++        return platform_origin
++    if agent_is_oneshot(agent):
++        from hermes_cli.oneshot import stamp_oneshot_origin
++
++        return stamp_oneshot_origin(agent)
++    if hint == "internal_notification":
++        return hint
++    if display_kind:
++        from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS
++
++        if display_kind in MACHINERY_DISPLAY_KINDS or display_kind in PRODUCER_NOTICE_DISPLAY_KINDS:
++            return "internal_notification"
++        return UNKNOWN
++    message = user_message if isinstance(user_message, dict) else {"role": "user", "content": user_message}
++    if is_compaction_summary_message(message) or is_compression_continuation_marker(message):
++        return "compaction_continuation"
++    return "user" if hint == "user" else UNKNOWN
++
++
++@contextmanager
++def turn_origin(agent, *, persist_user_display_kind=None, user_message=None):
++    """Consume one agent-specific gateway hint and scope the result to this turn."""
++    bound = _HINT.get()
++    _HINT.set(None)
++    hint = bound[1] if bound is not None and bound[0] is agent else UNKNOWN
++    try:
++        origin = _classify(agent, hint, persist_user_display_kind, user_message)
++    except Exception:
++        logger.debug("JEV turn origin could not be verified", exc_info=True)
++        origin = UNKNOWN
++    token = _ACTIVE.set((agent, origin))
++    try:
++        yield origin
++    finally:
++        _ACTIVE.reset(token)
++
++
++def current(agent):
++    active = _ACTIVE.get()
++    return active[1] if active is not None and active[0] is agent else UNKNOWN
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -1364,7 +1364,13 @@
+                         raise TurnAbandoned(ctx.session_key)
+                     from agent.anthropic_credentials import capture_claude_code_refusal
+                     from gateway.hud_tab_turn import hud_tab_result
+-                    with capture_claude_code_refusal() as claude_refused:
++                    from agent import turn_origin as _turn_origin
++                    from gateway.session_context import _SESSION_TURN_EVENT
++                    _turn_origin_hint = _turn_origin.gateway_hint(
++                        _SESSION_TURN_EVENT.get(), inbound_message_id=ctx.inbound_message_id,
++                        display_kind=ctx.persist_user_display_kind, scheduled_heartbeat=ctx.scheduled_heartbeat,
++                    )
++                    with _turn_origin.bind_gateway_hint(agent, _turn_origin_hint), capture_claude_code_refusal() as claude_refused:
+                         result = hud_tab_result(agent, agent_history, kwargs) or agent.run_conversation(api_message, **kwargs)
+                         _apply_claude_code_refusal_if_applicable(result, agent, claude_refused())
+                 finally:
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -910,10 +910,12 @@
+                 self._wake_full_fifo(SessionRef(self.profile_id, sid))
+         raw = getattr(event, 'raw_message', None)
++        from agent.turn_origin import feishu_admission_receipt
+         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
++        feishu_receipt = feishu_admission_receipt(event) if not opted and rewrite is None else None
+         return await tracked_write(self, partial(
+             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
+             request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
+-            raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
++            raw=raw, owner_raw=raw if opted else feishu_receipt, relay_arrival=getattr(event, '_relay_arrival', None)),
+             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
+             refused=refused)
+
+@@ -1917,6 +1919,14 @@
+     async def _run_claimed(self, ref, live, row, *, resume=None):
+         """Execute and settle one claimed admission; False when the drain must stop after it."""
+         from gateway.session_settlement_recovery import run_claimed_admission
++        if resume is not None or row.get('batch_ids'):
++            # A claimed batch may combine people with producer messages. The head's
++            # live inbound proof only describes that one row, never the combined prompt.
++            from agent.turn_origin import FeishuReceipt
++            with self._raw_lock:
++                admission_id = row['admission_id']
++                if isinstance(self.admission_raw.get(admission_id), FeishuReceipt):
++                    del self.admission_raw[admission_id]
+         return await run_claimed_admission(self, ref, live, row, resume=resume)
+
+     @staticmethod
+diff --git a/hermes_cli/oneshot.py b/hermes_cli/oneshot.py
+--- a/hermes_cli/oneshot.py
++++ b/hermes_cli/oneshot.py
+@@ -35,6 +35,13 @@
+     "api_calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+     "reasoning_tokens", "estimated_cost_usd",
+ )
++
++
++def stamp_oneshot_origin(agent) -> str:
++    """Record the explicit one-shot launch policy on the executing agent."""
++    from agent import turn_origin as _turn_origin
++
++    return _turn_origin.stamp(agent, "oneshot")
+
+
+ def _auxiliary_usage(session_db, session_id: Optional[str], *, persistence=None) -> dict[str, dict]:

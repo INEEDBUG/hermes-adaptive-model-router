@@ -56,7 +56,7 @@ KNOWN_ROUTES = ('deepseek_flash', 'mimo_pro')
 # Human-turn provenance (v0.2.0)
 # ---------------------------------------------------------------------------
 # A turn's origin is a *structural* label supplied by the gateway (see
-# patches/hermes-v0.21.5-turn-origin.patch). It is never inferred from message text, and a
+# the version-specific patches under patches/). It is never inferred from message text, and a
 # missing label is never treated as `user`.
 TURN_ORIGINS = ('user', 'internal_notification', 'compaction_continuation', 'background_review',
                 'subagent', 'oneshot', 'cron', 'curator', 'api_server', 'unknown')

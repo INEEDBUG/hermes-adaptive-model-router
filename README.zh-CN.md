@@ -6,7 +6,7 @@
 
 ![用户请求仍交给当前模型，另一条路径用脱敏样本生成模型建议，不会自动切换。](docs/images/overview.svg)
 
-适配并测试于 **Hermes Agent v0.21.5**。自动切换模型仍在设计中。
+为 **Hermes Agent v1.1.2**（`d8778557`）和旧版 **v0.21.5** 提供各自的补丁。自动切换模型仍处于关闭状态。
 
 > **数据边界**　下方安装示例显式关闭采集，默认允许的平台列表为空。开启影子采集后，符合条件的消息会经过脱敏和截断，再将片段发送给 **TypeSafe JEV**。
 
@@ -14,7 +14,7 @@
 
 | 到达网关的回合 | 插件行为 |
 | --- | --- |
-| 用户在允许的平台上发送消息 | 核对回合来源，消息通过隐私检查后，将一次路由观测加入队列。 |
+| 用户在允许的平台上发送符合条件的消息 | 核对回合来源，消息通过隐私检查后，将一次路由观测加入队列。v1.1.2 仅放行经核验的实时飞书消息。 |
 | 子代理、内部通知、后台审查或续接回合使用同一平台 | 在构建路由摘要前拒绝该回合。来源缺失或未知时也拒绝。 |
 | JEV 超时、出错或队列已满 | 丢弃决策或样本，网关继续执行该回合。 |
 
@@ -35,19 +35,24 @@ python3 tests/test_state.py
 
 ## 启用影子采集
 
-先确认与版本绑定的回合来源补丁通过源码检查，再明确允许哪些平台向 JEV 发送脱敏后的消息片段。在此之前保持路由器关闭。准备 Hermes Agent v0.21.5 的 Git 工作副本，并从路由器仓库根目录运行命令。已有生产部署请参考[受控部署手册](docs/controlled-production-convergence.md)。
+在源码检查通过前保持采集关闭。从路由器仓库根目录运行下列命令。已有部署请参考[受控部署手册](docs/controlled-production-convergence.md)。
 
-1. **验证回合来源。** 将 `hermes_root` 指向 Hermes 工作副本。如果已应用过补丁，只运行最后一条检查命令。否则先查看[最小上游补丁](patches/hermes-v0.21.5-turn-origin.patch)。公开补丁缺少新文件 `agent/turn_origin.py` 的差异块头。下面只做预检，不会应用补丁。若尚未集成完整补丁，请停在这一步并保持路由器关闭。
+1. **验证回合来源。** v1.1.2（`d8778557`）使用[对应补丁](patches/hermes-v1.1.2-turn-origin.patch)。如已应用补丁，只运行最后一条检查命令。
 
    ```bash
    hermes_root=/path/to/hermes-agent
-   patch_file="$PWD/patches/hermes-v0.21.5-turn-origin.patch"
+   patch_file="$PWD/patches/hermes-v1.1.2-turn-origin.patch"
 
-   (cd "$hermes_root" && patch --dry-run -p1) < "$patch_file"
+   (cd "$hermes_root" && patch --dry-run --batch -N -p1) < "$patch_file" &&
+   (cd "$hermes_root" && patch --batch -N -p1) < "$patch_file" &&
    python3 tools/check_turn_origin_patch.py --hermes-root "$hermes_root"
    ```
 
-   退出码 `0` 表示集成完好。如果返回 `3`，保持路由器关闭，处理源码不匹配问题后再继续。升级 Hermes 后应再次验证。
+   检查工具通过安装标记 `install-stamp.json` 或 Git 提交识别 v1.1.2。官方标签中的 `pyproject.toml` 仍写着 `1.0.6`。退出码 `0` 表示源码集成通过检查。若返回 `3`，保持采集关闭并处理不匹配。升级 Hermes 后应再次检查。
+
+   旧版继续保留 [v0.21.5 补丁](patches/hermes-v0.21.5-turn-origin.patch)。公开差异文件缺少新增 `agent/turn_origin.py` 的差异块头。开启采集前，必须用源码检查工具确认补丁已完整集成。
+
+   v1.1.2 只有经核验、由真人实时发送的飞书 `im.message.receive_v1` 消息可以获得 `turn_origin == "user"` 标签。CLI、重放、合批和自动任务等回合会在构建路由摘要前被拒绝。
 
 2. **安装插件。** 将 `HERMES_HOME` 设为目标网关实际使用的目录。检查预览结果后再安装。
 
@@ -60,14 +65,20 @@ python3 tests/test_state.py
 
    [安装器](tools/install_plugin.sh)会复制插件，在缺少 `JEV_ROUTER_ROOT` 时添加该值，并使用 `PATH` 中的 `hermes` CLI 将 `jev-shadow-router` 合并到 `plugins.enabled`。修改已有的 `.env` 或 `config.yaml` 前会先备份，相应备份失败则停止。安装器默认以 `shadow` 初始化新的状态文件，所以上例显式传入 `--state-mode off`。重复安装时，已有的 `mode.json` 和 `KILL` 文件逐字节保留。重启前请确认当前运行模式。
 
-3. **配置并启动采集。** 照[配置样例](examples/config.example.env)设置目标网关的环境变量或 `.env`。配置 `TYPESAFE_API_KEY`，在 `JEV_ALLOWED_PLATFORMS` 中填写允许采集真人消息的平台（例如 `feishu`），在 `JEV_AVAILABLE_ROUTES` 中仅列出该部署已验证的路由。重启网关以加载插件和环境配置，再预览并启用采集。
+3. **配置并启动影子采集。** 照[配置样例](examples/config.example.env)设置目标网关的环境变量或 `.env`。配置 `TYPESAFE_API_KEY`，在 `JEV_AVAILABLE_ROUTES` 中仅列出已验证的路由。v1.1.2 如获准采集飞书消息，将 `JEV_ALLOWED_PLATFORMS` 设为 `feishu`。保持采集关闭并[检查 JEV 访问](#检查-jev-访问)。通过后重启网关以加载插件和配置，再预览并开启影子采集。
 
    ```bash
    python3 tools/init_state.py --dry-run
    python3 tools/init_state.py
    ```
 
-   从允许的平台发送一条测试消息，在 `$HERMES_HOME/logs/router` 或配置的 `JEV_LOG_DIR` 中检查影子遥测。可运行 `python3 tools/shadow_stats.py` 查看汇总。
+   v1.1.2 请由真人实时发送一条飞书测试消息，在 `$HERMES_HOME/logs/router` 或配置的 `JEV_LOG_DIR` 中检查影子遥测。可运行 `python3 tools/shadow_stats.py` 查看汇总。
+
+### 检查 JEV 访问
+
+运行 `python3 tools/check_jev_access.py` 查询 TypeSafe 的模型列表。要同时验证路由请求，运行 `python3 tools/check_jev_access.py --synthetic`。该命令会额外发送一次固定的合成请求，可能消耗额度。两种检查均可在真实消息采集关闭时运行。
+
+如果返回 `http_403_organization_deactivated`，请保持采集关闭，等 TypeSafe 恢复组织状态后再次验证路由请求。更换模型无法解决此错误。影子进程遇到此类拒绝会停止发送后续样本，包括已排队的样本。排障后需重启网关才能解除该进程内的暂停，磁盘上的采集开关不会自动改变。
 
 ### 运行时配置
 
@@ -104,6 +115,8 @@ touch "$HERMES_HOME/jev_router/state/KILL"
 [架构](docs/architecture.md) · [隐私模型](docs/privacy-model.md) · [结果信号](docs/privacy-safe-outcome-signals.md) · [安全策略](SECURITY.md)
 
 ## 生产验证证据
+
+下方已发布的观测结果来自旧版 v0.21.5。
 
 | 检查 | 已发布的结果 |
 | --- | --- |

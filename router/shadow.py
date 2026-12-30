@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import queue
 import threading
-import time
 from datetime import datetime, timezone
 
 from . import client, config
@@ -30,6 +29,9 @@ from . import client, config
 # empty, so nothing in this module can assume an alternative provider works.
 _q: "queue.Queue" = queue.Queue(maxsize=8)
 _worker_started = False
+# A disabled organization needs operator intervention. Stop sending queued and
+# subsequent samples for the lifetime of this worker. The persisted mode is untouched.
+_access_blocked = threading.Event()
 _lock = threading.Lock()
 _stats = {'turns': 0, 'deepseek_flash': 0, 'mimo_pro': 0, 'errors': 0,
           'privacy_fallback': 0, 'latencies': []}
@@ -128,9 +130,16 @@ def _features(item: dict) -> dict:
     }
 
 
+def access_blocked() -> bool:
+    return _access_blocked.is_set()
+
+
 def _work(item: dict):
-    t0 = time.time()
+    if access_blocked():
+        return
     decision = client.route(item['dossier'], timeout=config.timeout_seconds())
+    if decision.get('error') == client.ORG_DISABLED:
+        _access_blocked.set()
     would = simulate(decision)
     probs = decision.get('probabilities') or {}
     rec = {
@@ -197,6 +206,8 @@ def submit(dossier: dict, *, turn_id=None, actual_model=None, redaction_count=No
     without keeping any text.
     """
     global _worker_started
+    if access_blocked():
+        return False
     with _lock:
         if not _worker_started:
             t = threading.Thread(target=_runner, name='jev-shadow', daemon=True)

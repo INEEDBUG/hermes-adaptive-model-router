@@ -86,6 +86,11 @@ try:
     write_tree(b, {'config.txt': f'DEEPSEEK_API_KEY={FAKE_KEY}\n'})
     rc, out = run_scan(b)
     chk('A2 a real-shaped secret -> exit 1', rc == 1 and 'prefixed_api_key' in out, f'rc={rc}')
+
+    patch_tree = tmp / 'patch_leak'
+    write_tree(patch_tree, {'patches/change.patch': f'+value={FAKE_KEY}\n'})
+    rc, out = run_scan(patch_tree)
+    chk('A2p a patch is scanned before commit', rc == 1 and 'prefixed_api_key' in out, f'rc={rc}')
     chk('A3 findings never print the matched content', FAKE_KEY not in out and 'abcDEF' not in out)
 
     # The bypass this hardening exists for: a file that mentions the scanner's own

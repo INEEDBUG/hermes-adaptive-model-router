@@ -27,6 +27,9 @@ jobs:
       - name: router tests (offline)
         run: python3 tests/test_router.py
 
+      - name: access diagnostics and disabled-organization handling (offline)
+        run: python3 tests/test_jev_access.py
+
       - name: kill-switch resolver tests
         run: python3 tests/test_state.py
 
@@ -87,3 +90,21 @@ jobs:
       # a bare scan that cannot run history, or leaves objects unread, is not a pass.
       - name: secret / privacy scan (tree + history, fail on incomplete)
         run: python3 tools/secret_scan.py --root . --git
+
+      - name: Check out pinned upstream files for the origin patch
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+          persist-credentials: false
+          path: upstream-112
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /agent/conversation_loop.py
+            /agent/turn_api_request.py
+            /gateway/run_turn_runner.py
+            /gateway/session_authority.py
+            /hermes_cli/oneshot.py
+
+      - name: Verify patch and native admission against Hermes v1.1.2 (offline)
+        run: python3 tests/test_origin_112.py --hermes-root upstream-112

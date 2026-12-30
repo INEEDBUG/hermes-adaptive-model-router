@@ -15,6 +15,9 @@ import pathlib
 import sys
 import tempfile
 import time
+import io
+import urllib.error
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -223,18 +226,15 @@ chk('D11 duplicate/odd-cased names collapse to one entry each',
 set_routes(None)
 
 print('=== E. fault injection: unreachable / bad credential / malformed ===')
-os.environ['TYPESAFE_BASE_URL'] = 'http://127.0.0.1:9'
-client.BASE_URL = 'http://127.0.0.1:9'
-r = client.route({'task': 'x'}, timeout=2.0)
+with patch.object(client, 'api_key', return_value='fake'), \
+        patch.object(client, '_open', side_effect=urllib.error.URLError(ConnectionRefusedError())):
+    r = client.route({'task': 'x'}, timeout=2.0)
 chk('E1 unreachable -> ok=False, no exception', r['ok'] is False and r['error'], f"error={r['error']}")
 
-client.BASE_URL = 'https://api.typesafe.ai'
-os.environ['TYPESAFE_API_KEY'] = 'invalid-key-for-fault-injection'
-r2 = client.route({'task': 'x'}, timeout=8.0)
+denied = urllib.error.HTTPError('https://example.invalid', 401, 'Unauthorized', {}, io.BytesIO())
+with patch.object(client, 'api_key', return_value='fake'), patch.object(client, '_open', side_effect=denied):
+    r2 = client.route({'task': 'x'}, timeout=8.0)
 chk('E2 invalid credential -> http_4xx', (r2['error'] or '').startswith('http_'), f"error={r2['error']}")
-
-_orig = client.urllib.request.urlopen
-
 
 class _Fake:
     status = 200
@@ -250,13 +250,10 @@ class _Fake:
         return False
 
 
-client.urllib.request.urlopen = lambda *a, **k: _Fake()
-r3 = client.route({'task': 'x'}, timeout=3.0)
+with patch.object(client, 'api_key', return_value='fake'), patch.object(client, '_open', return_value=_Fake()):
+    r3 = client.route({'task': 'x'}, timeout=3.0)
 chk('E3 unknown choice -> malformed, no exception',
     r3['ok'] is False and 'malformed' in (r3['error'] or ''), f"error={r3['error']}")
-client.urllib.request.urlopen = _orig
-os.environ.pop('TYPESAFE_API_KEY', None)      # fall back to the configured .env
-os.environ.pop('TYPESAFE_BASE_URL', None)
 
 # Live routing is strictly opt-in: a credential merely being present on the machine
 # must never make the default test run call an external service.

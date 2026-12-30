@@ -4,7 +4,7 @@
 
 | Component | Responsibility | Does not do |
 |---|---|---|
-| Plugin (`plugin/`) | Register one observer hook, resolve mode, deduplicate per-turn calls, apply the human-turn provenance gates | Modify requests, choose models |
+| Plugin (`plugin/`) | Resolve mode, apply provenance gates in one admission hook, and observe outcomes for admitted turns | Modify requests, choose models |
 | Rejection counters (`router/skip_telemetry.py`) | Content-free per-turn counters for turns the boundary rejected | Store any content |
 | Dossier builder (`router/dossier.py`) | Turn → minimal structured features | Read history, memory or tool output |
 | Redaction (`router/redact.py`) | Deterministic local sanitisation + unsafe detection | Call any external service |
@@ -14,28 +14,21 @@
 
 ## Insertion point
 
-The plugin uses an existing Hermes extension point, and v0.2.0 adds one minimal upstream
-integration next to it:
+The Hermes core patch supplies a structural `turn_origin` field to the
+`pre_api_request` observer hook. Without a usable origin, the router rejects the turn.
 
-- **Core integration patch**: `patches/hermes-v0.21.5-turn-origin.patch` (built and tested
-  against Hermes Agent v0.21.5) supplies the structural `turn_origin` label the provenance
-  boundary needs. Shadow routing logic remains plugin-based, while strict human-turn
-  provenance requires a minimal Hermes v0.21.5 turn_origin integration patch. Without it,
-  every turn lacks a usable origin and every turn is rejected — inert, not unguarded.
-- **Hook**: `pre_api_request`, dispatched by the agent runtime immediately before an
-  LLM call. Its payload already carries the current turn's user message, a turn
-  identifier, the model/provider about to be used and the API-call counter of the
-  turn.
-- **Why here**: the call site already wraps hook dispatch in error handling, so a
-  faulty hook cannot break a turn; and because the hook receives the model that is
-  about to execute, shadow records can state the real executing model next to the
-  routing suggestion.
-- **Cost**: register one hook, plus the minimal core integration patch above. No fork, no
-  proxy, no parallel runtime.
+| Hermes source | Core integration |
+|---|---|
+| v1.1.2, commit `d8778557` | [v1.1.2 patch](../patches/hermes-v1.1.2-turn-origin.patch) |
+| Legacy v0.21.5 | [v0.21.5 patch](../patches/hermes-v0.21.5-turn-origin.patch) |
 
-Anything the hook returns is request content. This plugin always returns `None`,
-which is what makes the shadow guarantee checkable by reading one line of code
-(`plugin/__init__.py`, `_on_pre_api_request`).
+Run `python3 tools/check_turn_origin_patch.py --hermes-root PATH` against the
+patched source tree. For v1.1.2 the checker uses `install-stamp.json` or the Git
+commit. The tag's `pyproject.toml` still reports `1.0.6`.
+
+The hook receives the current user message, turn identifier, selected model and
+provider, and API-call counter. The plugin's handler always returns `None`.
+Recommendations and outcome records leave Hermes' model selection unchanged.
 
 ### Runtime mode authority and durable installation
 
@@ -54,7 +47,7 @@ of replacing it, and initialises the state file. Every touched file is backed up
 Automatic switching is not implemented in this release: a state file recording `auto`
 is resolved to `shadow` and audited as `auto_not_implemented`.
 
-### Human-turn provenance boundary (v0.2.0)
+### Human-turn provenance boundary
 
 > The router only observes human-origin turns. Internal, subagent, background and
 > continuation turns are rejected before Routing Dossier construction.
@@ -82,15 +75,17 @@ once per API call.
 **Gate 1 alone is not a privacy boundary.** An internal notification, a background-review
 fork, a compaction continuation or a subagent turn can carry the same platform label as a
 human message, because a fork inherits `platform` from the session that spawned it — a
-background review of a Feishu conversation reports `platform=feishu`. Verified in
-production: internal-notification and background-review turns both arrived with
+background review of a Feishu conversation reports `platform=feishu`. In historical
+v0.21.5 validation, internal-notification and background-review turns both arrived with
 `platform=feishu` and were stopped only by gate 2.
 
-`turn_origin` is supplied structurally by the Hermes core (see the patch above), decided
-before the request is assembled, and never inferred from message text. Vocabulary: `user`,
-`internal_notification`, `compaction_continuation`, `background_review`, `subagent`,
-`oneshot`, `cron`, `curator`, `api_server`, `unknown`. A missing, empty or unrecognised
-origin is rejected — never defaulted to `user` (fail-closed).
+The core decides `turn_origin` before the request is assembled, without inferring
+human authorship from message text. On v1.1.2, the gateway verifies the official
+Feishu adapter's live `im.message.receive_v1` event, including the human sender and
+matching message and chat IDs. The verified receipt is carried in memory to the
+matching turn. CLI, replayed, batched, and automated turns remain ineligible,
+even when they share a Feishu session or platform label. Missing, empty and
+unrecognised origins also fail the gate.
 
 Validation: `tools/check_turn_origin_patch.py` checks the version target, every patch
 marker, the plugin's two gates and an offline behavioural proof (missing/unknown/non-`user`
@@ -101,8 +96,7 @@ fail-closed paths, per-turn counting, concurrency isolation, content-free teleme
 provenance in the record. See `docs/privacy-model.md` for the privacy statement and
 `docs/shadow-mode.md` for what the record and the counters contain.
 
-Built and tested against Hermes Agent v0.21.5. Hermes Agent is a Nous Research project;
-this repository is an independent plugin project with no affiliation to it.
+Hermes Agent is a Nous Research project. This repository provides an independent integration.
 
 ## Data flow (shadow)
 
@@ -138,6 +132,7 @@ path is a local counter and nothing else.
 |---|---|
 | Routing service unreachable | Classified `timeout`/`urlerror_*`, turn unaffected |
 | HTTP 401/429/5xx | Classified `http_<code>`, turn unaffected |
+| `http_403_organization_deactivated` | Keep shadow collection off until TypeSafe restores the organization, then retest. Changing the model does not clear this error. |
 | Malformed or partial answer | Classified `malformed_*`, record rejected |
 | Worker exception | Swallowed inside the worker thread |
 | Queue saturation | Sample dropped (bounded queue, size 8) |
@@ -146,6 +141,12 @@ path is a local counter and nothing else.
 | Turn is not provably human (origin missing, empty, unknown or ≠ `user`) | Rejected before dossier construction; content-free counter; routing service never called |
 | `JEV_ALLOWED_PLATFORMS` empty (the public default) | Nothing is observed until an operator names a platform |
 | Core integration patch absent or drifted | Every turn lacks a usable origin → zero routing calls; `tools/check_turn_origin_patch.py` exits 3 |
+
+### JEV access check
+
+`python3 tools/check_jev_access.py` queries TypeSafe’s model list by default.
+`--synthetic` also tests the routing endpoint with one fixed synthetic request
+and may use credits. Either check can run with real-message collection off.
 
 ## Concurrency model (as analysed for future auto mode)
 
