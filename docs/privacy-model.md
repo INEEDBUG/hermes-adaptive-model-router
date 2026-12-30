@@ -2,9 +2,12 @@
 
 ## Threat model
 
-The routing decision requires a third-party service to read *something* about the
-turn. The design question is therefore not "can we avoid sending data" but "what is
-the smallest thing we can send, and what happens when that thing is still unsafe".
+The selected decision engine determines where data goes. TypeSafe JEV and
+DeepSeek Flash receive redacted text and task features. A `local` engine sends
+its input only to an existing OpenAI-compatible chat service on IPv4 loopback
+(`http://127.0.0.1:<port>/v1`), without a proxy or remote API key. The `rules`
+engine uses derived features within the process and makes no HTTP request.
+The plugin does not install a local inference service.
 
 Assumed adversaries/risks:
 
@@ -14,16 +17,15 @@ Assumed adversaries/risks:
    of "smart routing".
 4. A routing outage being mistaken for an agent outage.
 
-## Human-turn provenance boundary (v0.2.0)
+## Human-turn provenance boundary
 
 > The router only observes human-origin turns. Internal, subagent, background and
 > continuation turns are rejected before Routing Dossier construction.
 
-A routing observation **is a privacy event**: it sends a sanitised, truncated copy of the
-current turn to a third-party decision service. Only a human-origin turn may cause one.
-Turns that carry the same *topic* but not the same *origin* — a self-injected
-notification, a background-review fork, a compaction continuation, a delegated subagent —
-are therefore not "less private"; they are not eligible to be observed at all.
+Every engine is subject to the same provenance check. Only a verified human
+turn on an allow-listed platform can produce a recommendation. Internal
+notifications, background reviews, continuations and subagent turns are
+rejected before the dossier is built.
 
 The boundary is two gates, **both evaluated before a Routing Dossier is built**:
 
@@ -36,10 +38,20 @@ Failing either gate returns immediately: the `redact → dossier.build → shado
 chain is never entered — no text is redacted, no dossier is built, nothing is queued — and
 the routing service is never reached.
 
-The public default for `JEV_ALLOWED_PLATFORMS` is **empty**, which means no platform is
-allowed: the router stays inert until an operator names one (`feishu`, `telegram`, …).
-So the default deployment observes nothing, and a turn that is not provably human is not
-observed even when its platform *is* named.
+The default `JEV_ALLOWED_PLATFORMS` is empty. On Hermes v1.1.2, a verified
+live Feishu `im.message.receive_v1` event from a human sender can qualify when
+`feishu` is on the allowlist. CLI, replayed, batched and automated turns are
+ineligible. The native integration reads only the current text from the
+Feishu WebSocket SDK event, with matching sender, chat and message identifiers.
+The accessor expires when the request hook returns. Quoted history, adapter
+instructions, media, and unverified payloads are excluded. On Feishu, both
+Flash and the loopback HTTP engine require this v1.1.2 accessor.
+
+New shadow states written by tools/init_state.py pin the selected engine.
+If the configured destination changes, the plugin resolves the mode to off.
+An already issued HTTP request may finish after a stop. Pending items are
+checked again before dispatch. The local endpoint must itself be trusted
+to run offline if no outside processing is desired.
 
 ### Why the platform allowlist alone is not a privacy boundary
 
@@ -47,15 +59,15 @@ Gate 1 answers "which platform", not "who spoke". An internal notification, a
 background-review fork, a compaction continuation or a subagent turn can carry the same
 platform label as a human message, because a fork inherits `platform` from the session that
 spawned it — a background review of a Feishu conversation reports `platform=feishu`.
-Verified in production: internal-notification **and** background-review turns both arrived
+In historical v0.21.5 shadow validation, internal-notification and background-review turns both arrived
 with `platform=feishu` and were stopped only by gate 2. Allow-listing a platform without
 gate 2 would have admitted internal turns of that platform.
 
 ### Where the provenance label comes from
 
-`turn_origin` is supplied **structurally** by the Hermes core, decided before the request is
-assembled (see `patches/hermes-v0.21.5-turn-origin.patch`, built and tested against Hermes
-Agent v0.21.5):
+`turn_origin` is supplied structurally by the Hermes core before assembling the request.
+Use the [v1.1.2 patch](../patches/hermes-v1.1.2-turn-origin.patch) or the
+[legacy v0.21.5 patch](../patches/hermes-v0.21.5-turn-origin.patch). Defined origins include
 
 `user`, `internal_notification`, `compaction_continuation`, `background_review`, `subagent`,
 `oneshot`, `cron`, `curator`, `api_server`, `unknown`.
@@ -71,11 +83,8 @@ label by treating it as `user`.
 
 ### Correction to the v0.1.x wording
 
-Earlier versions of these documents said the integration needs "zero Hermes core patches".
-That is no longer accurate, and the accurate sentence is:
-
-> Shadow routing logic remains plugin-based, while strict human-turn provenance requires a
-> minimal Hermes v0.21.5 turn_origin integration patch.
+The v0.1.x documentation described an unpatched core. The strict provenance
+gate introduced in v0.2.0 relies on the matching Hermes core patch.
 
 ### Optional defense in depth
 
@@ -86,16 +95,16 @@ it is never the boundary.
 
 ## Data minimisation
 
-Sent in the dossier:
+An eligible human turn can cause at most one extra HTTP classification
+request. Remote requests may incur charges. The HTTP input can include
 
-- the **current turn only**, after deterministic redaction, truncated to at most
-  1200 characters;
+- the current turn only, after deterministic redaction, capped at 1,200 characters;
 - boolean requirement flags: tool use, shell, coding, debugging, research, long context;
 - boolean risk flags: destructive action, production change, sensitive-content detected;
 - runtime counters: previous failures, verification failed;
 - the advertised route list.
 
-Never sent:
+The dossier excludes
 
 - conversation history or the session transcript;
 - long-term memory / memory documents;
@@ -144,8 +153,8 @@ keeps that behaviour, so `redaction_count` can be compared across releases.
 
 ## Privacy fallback
 
-If redaction encounters material it cannot sanitise with confidence — private key
-blocks — the turn is **not** sent for routing at all. A local record is written with
+Recognised private-key material blocks the decision request. The plugin
+writes a local record with
 `route = LOCAL_PRIVACY_FALLBACK` and the reason, and the turn proceeds with the
 gateway's configured model. Fail-closed on privacy, fail-open on availability: the
 two policies are deliberately kept apart.
@@ -154,12 +163,16 @@ two policies are deliberately kept apart.
 
 - Telemetry has a fixed, tested field allow-list; adding a field that could carry
   content fails the test suite.
-- Authorization headers are never logged, at any level.
+- The selected cloud engine’s credential is used in its authorization header,
+  outside the decision payload and local telemetry.
 - Credentials are read from the environment or a local `.env` file; they are never
   written back, echoed, or included in error output.
 - Accepted shadow records carry the turn's provenance labels (`platform`,
   `turn_origin`) as bounded enumeration values — never the text that was used to
   decide them.
+- Decision telemetry records `decision_engine`, `decision_model` and `score_kind`.
+  Flash and local scores are uncalibrated model self-scores. Rules scores are
+  heuristic. Analyse these apart from JEV accuracy metrics.
 - The repository ships synthetic examples only. No production telemetry, session
   database or log is part of this project.
 
@@ -182,32 +195,21 @@ properties enforce that structurally rather than by convention:
 Reason categories: `allowlist_empty`, `missing_platform`, `platform_not_allowed`,
 `missing_origin`, `origin_not_user`, `invariant_violation`, `other`.
 
-## What the routing service receives, and what it can still infer
+## What a remote decision service can infer
 
-Be precise here, because the honest statement is stronger than an absolute one:
+A remote engine receives the redacted text and task features described above.
+The service can also infer the timing and frequency of requests and the shape
+of the tasks it classifies. The two provenance gates determine whether a turn
+can produce a request. Pattern-based redaction remains limited to recognised
+patterns in eligible content.
 
-**It does receive** — for an admitted **human-origin** turn only — the sanitised,
-truncated text of the current turn, plus boolean requirement flags (tool use, shell,
-coding, debugging, research, long context), boolean risk flags (destructive action,
-production change) and the runtime counters. Saying "the decision service cannot see your
-data" would be wrong: that text is the input it routes on, and the two gates do not remove
-it — they decide which turns produce a request at all. A rejected turn produces none, so
-none of its text leaves the host.
-
-**It never receives** the surrounding context: conversation history, long-term memory,
-tool output, file contents, credentials or tokens, hostnames and internal addresses,
-device identifiers, chat identifiers, or the system prompt. Those inputs are not merely
-filtered out — the dossier builder never receives them, so they cannot be transmitted.
-
-**It can still infer** approximate task shape (length bucket, workload and risk flags),
-request timing and frequency, and the distribution of decisions it produced. That is not
-your data, but it is metadata about your work. Deployments with stricter requirements
-should run the router in `off` mode or place the decision service inside a trusted
-boundary of their own.
+Set collection to `off` before changing engines and restart the gateway before
+resuming. An engine error never sends the input to a second engine. For
+engine configuration and the stop switch, see the [README](../README.md).
 
 ## What is implemented, validated and planned
 
-- **Implemented (v0.2.0)**: the two-gate admission check evaluated before dossier
+- **Introduced in v0.2.0**: the two-gate admission check evaluated before dossier
   construction; the structural `turn_origin` label, supplied by the minimal Hermes
   v0.21.5 integration patch; content-free rejection counters; a platform allowlist whose
   public default is empty; the optional invariant marker detector; and
@@ -217,11 +219,11 @@ boundary of their own.
   telemetry, anomaly detector, provenance carried into the shadow record). The drift
   checker's behavioural proof is offline as well: missing/unknown/non-`user` origin → zero
   calls to the routing service; allow-listed human turn → exactly one.
-- **Observed in production, shadow mode only** (sanitised summary, no ids, no timestamps):
+- **Historical v0.21.5 shadow validation** (sanitised summary):
   human turn → 1 routing decision; subagent → 0; internal notification → 0; background
   review → 0; missing/unknown origin → 0; concurrent user/background isolation → PASS;
-  content-free rejection telemetry → PASS. Production runs in shadow mode and automatic
-  switching remains disabled; nothing was observed in auto mode.
+  content-free rejection telemetry → PASS. The measurements cover the legacy
+  JEV shadow path.
 - **Planned, not present here**: automatic model switching. It is not implemented in this
   release; a state file that records `auto` is downgraded to `shadow` and audited as
   `auto_not_implemented`. The provenance boundary changes nothing about that.
@@ -242,6 +244,5 @@ makes redaction a DLP control.
   integration is missing or drifts, the effect is inertness — every turn rejected, no
   routing at all — never an unguarded fallback. It also means no observation until the patch
   is re-applied.
-- The boundary admits a turn; it does not make the admitted turn private. For an admitted
-  human turn the sanitised, truncated current-turn text **is** transmitted to the decision
-  service, and pattern-based redaction is not a confidentiality guarantee.
+- Remote HTTP engines receive the redacted current-turn fragment for eligible
+  turns. Redaction cannot guarantee confidentiality.

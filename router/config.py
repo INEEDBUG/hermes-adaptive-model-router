@@ -51,6 +51,7 @@ DEFAULTS = {
 # prepares this configuration surface for it — but adding a route for real still means
 # extending its criteria, telemetry, simulation and tests.
 KNOWN_ROUTES = ('deepseek_flash', 'mimo_pro')
+DECISION_ENGINES = ('jev', 'deepseek_flash', 'rules', 'local')
 
 # ---------------------------------------------------------------------------
 # Human-turn provenance (v0.2.0)
@@ -97,6 +98,14 @@ def raw(name: str, default: str = '') -> str:
     if v is None or v == '':
         v = DEFAULTS.get(name, default)
     return str(v)
+
+
+def decision_engine() -> str | None:
+    """Only a missing selector retains the original JEV behavior. Typos disable submission."""
+    value = raw('JEV_DECISION_ENGINE', 'jev')
+    explicit = os.environ.get('JEV_DECISION_ENGINE', _cache['env'].get('JEV_DECISION_ENGINE', value))
+    name = explicit.strip().lower()
+    return name if name in DECISION_ENGINES else None
 
 
 def mode() -> str:

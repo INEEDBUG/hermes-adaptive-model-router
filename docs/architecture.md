@@ -8,7 +8,7 @@
 | Rejection counters (`router/skip_telemetry.py`) | Content-free per-turn counters for turns the boundary rejected | Store any content |
 | Dossier builder (`router/dossier.py`) | Turn → minimal structured features | Read history, memory or tool output |
 | Redaction (`router/redact.py`) | Deterministic local sanitisation + unsafe detection | Call any external service |
-| Client (`router/client.py`) | One routing request, full error classification | Retry, block, raise |
+| Decision engine | One configured classifier, with a single attempt per admitted turn | Retry via another engine or switch providers |
 | Shadow worker (`router/shadow.py`) | Bounded queue, daemon worker, telemetry, simulation | Delay the request path |
 | State (`router/state.py`) | Per-turn runtime mode resolution (fail-safe off) | Touch provider/model selection |
 
@@ -47,14 +47,34 @@ of replacing it, and initialises the state file. Every touched file is backed up
 Automatic switching is not implemented in this release: a state file recording `auto`
 is resolved to `shadow` and audited as `auto_not_implemented`.
 
+### Decision engines
+
+`JEV_DECISION_ENGINE` selects a single engine for each decision. With the setting
+unset, the legacy `jev` engine uses TypeSafe JEV. `deepseek_flash` sends a
+JSON classification request to `https://api.deepseek.com/chat/completions`
+with `deepseek-flash` and thinking disabled. It uses `DEEPSEEK_API_KEY` from
+the process environment or Hermes `.env`. `rules` evaluates structured features
+locally without HTTP. `local` requires `JEV_LOCAL_BASE_URL` set to
+`http://127.0.0.1:<port>/v1` and an explicit `JEV_LOCAL_MODEL`. It calls an
+existing OpenAI-compatible chat service directly over loopback, without proxying,
+a remote API key, or an inference service installed by the plugin.
+
+Switch an engine while collection is `off`, then restart the gateway before
+resuming shadow collection. `mode.json` and the `KILL` sentinel still control
+collection. An engine error ends that decision attempt. Hermes continues the
+turn with its configured model.
+
+Every HTTP engine can make up to one extra request per eligible human turn. The
+text sent to it is redacted and capped at 1,200 characters. Remote requests may
+incur charges. Read [the privacy model](privacy-model.md) for the data boundary.
+
 ### Human-turn provenance boundary
 
 > The router only observes human-origin turns. Internal, subagent, background and
 > continuation turns are rejected before Routing Dossier construction.
 
-A routing observation is a privacy event: it hands a sanitised, truncated copy of the
-current turn to a third-party decision service. Only a human-origin turn may cause one, so
-the boundary is placed in the hook path **before anything is built**:
+An HTTP decision engine can receive a sanitised fragment of a human-origin turn.
+All engines share the same provenance gates, applied before the dossier is built:
 
 ```
 pre_api_request
@@ -62,7 +82,7 @@ pre_api_request
   → first API call of this turn?            (retries and tool-loop iterations dropped)
   → gate 1: platform      ∈ JEV_ALLOWED_PLATFORMS
   → gate 2: turn_origin   == "user"         (authoritative)
-  → redact → dossier.build → shadow.submit  → routing service
+  → redact → dossier.build → shadow.submit  → selected engine
 ```
 
 Both gates live in one function (`plugin/__init__.py`, `_admit`) that runs before
@@ -106,7 +126,7 @@ sequenceDiagram
     participant G as Hermes Gateway
     participant P as Router plugin
     participant W as Shadow worker
-    participant J as JEV service
+    participant E as Selected engine
     U->>G: turn
     G->>P: pre_api_request(user_message, turn_id, model, platform, turn_origin)
     P->>P: provenance gates (allow-listed platform AND turn_origin == "user")
@@ -115,8 +135,8 @@ sequenceDiagram
     else human-origin turn (admitted)
         P->>P: redact + build dossier
         P->>W: enqueue (non-blocking)
-        W->>J: POST /v1/systemone (dossier)
-        J-->>W: choice, confidence, probabilities
+        W->>E: Evaluate features or send one HTTP classification request
+        E-->>W: Recommendation and scores
         W->>W: append telemetry record
     end
     P-->>G: None (request unchanged)
@@ -126,11 +146,17 @@ sequenceDiagram
 The user-visible path is `U → G → LLM`. The routing path is a side channel; the rejection
 path is a local counter and nothing else.
 
+Records identify the classifier with `decision_engine`, `decision_model` and
+`score_kind`. `actual_model` identifies the model that answered the turn.
+Flash and local scores are uncalibrated model self-scores (`self_report`).
+Rules scores are heuristic (`heuristic`). Keep these separate from JEV
+accuracy metrics when evaluating results.
+
 ## Failure containment
 
 | Failure | Handling |
 |---|---|
-| Routing service unreachable | Classified `timeout`/`urlerror_*`, turn unaffected |
+| Selected engine is unavailable or returns an error | Records a failed decision, without retrying via another engine. The turn continues. |
 | HTTP 401/429/5xx | Classified `http_<code>`, turn unaffected |
 | `http_403_organization_deactivated` | Keep shadow collection off until TypeSafe restores the organization, then retest. Changing the model does not clear this error. |
 | Malformed or partial answer | Classified `malformed_*`, record rejected |
@@ -144,7 +170,8 @@ path is a local counter and nothing else.
 
 ### JEV access check
 
-`python3 tools/check_jev_access.py` queries TypeSafe’s model list by default.
+`python3 tools/check_jev_access.py` checks the legacy `jev` engine. It queries
+TypeSafe’s model list by default. Flash access is outside its scope.
 `--synthetic` also tests the routing endpoint with one fixed synthetic request
 and may use credits. Either check can run with real-message collection off.
 

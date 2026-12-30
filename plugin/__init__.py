@@ -161,6 +161,18 @@ def _admit(kwargs: dict) -> tuple:
     return True, platform, origin
 
 
+def _current_text(platform, kwargs, engine):
+    # Hermes 1.1.2 may have included quoted history, skill instructions or
+    # attachment metadata in user_message. Only consume the verified live text.
+    origin = sys.modules.get('agent.turn_origin')
+    if platform == 'feishu' and (engine in ('deepseek_flash', 'local')
+                                 or hasattr(origin, 'feishu_admission_receipt')):
+        reader = getattr(origin, 'verified_feishu_text', None)
+        return reader() if callable(reader) else None
+    # Legacy integration with no native-admission layer.
+    return kwargs.get('user_message')
+
+
 def _on_pre_api_request(**kwargs):
     try:
         from router import config, dossier, outcome, shadow, skip_telemetry
@@ -181,9 +193,10 @@ def _on_pre_api_request(**kwargs):
             return None
         # --- end boundary -------------------------------------------------------------
 
-        if shadow.access_blocked():
+        engine = config.decision_engine()
+        if engine is None or shadow.access_blocked(engine):
             return None
-        user_message = kwargs.get('user_message')
+        user_message = _current_text(platform, kwargs, engine)
         if not isinstance(user_message, str) or not user_message.strip():
             return None
 
@@ -203,7 +216,8 @@ def _on_pre_api_request(**kwargs):
 
         if meta.get('unsafe'):
             # Content we cannot sanitise safely is never sent out for routing.
-            shadow.log_privacy_fallback(turn_id=kwargs.get('turn_id'), actual_model=actual_model)
+            shadow.log_privacy_fallback(turn_id=kwargs.get('turn_id'), actual_model=actual_model,
+                                        platform=platform, turn_origin=origin, engine=engine)
             return None
 
         # ---- outcome cohort boundary ---------------------------------------------------
@@ -217,7 +231,7 @@ def _on_pre_api_request(**kwargs):
         outcome.observe_request(kwargs)
         # ---- end outcome cohort boundary -----------------------------------------------
 
-        shadow.submit(d, turn_id=kwargs.get('turn_id'), actual_model=actual_model,
+        shadow.submit(d, engine=engine, turn_id=kwargs.get('turn_id'), actual_model=actual_model,
                       redaction_count=meta.get('hits'), mode=mode,
                       platform=platform, turn_origin=origin)
     except Exception:

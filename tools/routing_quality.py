@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Routing-quality aggregates for the JEV shadow router — read only, offline, generation aware.
+"""Routing-quality aggregates for the shadow router, scoped to one generation and one engine.
 
 What this answers
 -----------------
-The shadow telemetry records what the routing service recommended (``route``) and what the
+The shadow telemetry records what the decision engine recommended (``route``) and what the
 router policy would have executed (``would_execute``). Those are two different things, and
 the gap between them is the policy's own decision, not the service's:
 
-* ``DIRECT_JEV_ROUTE``    — the route the JEV service recommended for the turn
+* ``DIRECT_ROUTE_DISTRIBUTION`` — routes the selected engine recommended
 * ``POLICY_WOULD_EXECUTE`` — the route the router policy would have used, given its
   confidence and margin gates and the routes this deployment declares as available
 
@@ -21,8 +21,9 @@ Generation separation is mandatory
 ----------------------------------
 Legacy and canonical records disagree on the meaning of ``would_execute`` and on how route
 availability is resolved, so routing-policy figures are always reported for exactly one
-deployment generation. ``--generation all`` yields record counts only and refuses to emit a
-routing figure.
+deployment generation and one known decision engine. The default engine is JEV;
+use ``--engine`` to select another. ``--generation all``, ``--engine all`` and
+``--engine unknown`` report record counts only.
 
 This tool writes nothing. It never opens the production database for writing, never touches a
 counter file, and refuses a ``--json`` destination inside the deployment's own directories.
@@ -39,6 +40,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import statistics
 import sys
 
@@ -50,6 +52,11 @@ FEATURES = ["coding", "debugging", "research", "tool_use", "shell", "long_contex
 CONF_THRESHOLDS = [0.55, 0.60, 0.65, 0.70, 0.75]
 MARGIN_THRESHOLDS = [0.10, 0.15, 0.20, 0.30]
 QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
+_SCORE_KINDS = {"jev": "provider", "deepseek_flash": "self_report", "rules": "heuristic", "local": "self_report"}
+_ROUTE_LABELS = ("deepseek_flash", "mimo_pro")
+_PRIVACY_FALLBACK = "LOCAL_PRIVACY_FALLBACK"
+_MODEL_LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+_DAY_LABEL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -65,14 +72,18 @@ def _load_sibling(name: str, filename: str):
 def load_records(logdir: pathlib.Path):
     recs = []
     for p in sorted(logdir.glob("shadow-*.jsonl")):
+        day = p.stem.removeprefix("shadow-")
+        day = day if _DAY_LABEL.fullmatch(day) else "unknown"
         for line in p.read_text(errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
                 r = json.loads(line)
-            except Exception:
+            except (ValueError, RecursionError):
                 continue
-            r["_day"] = p.name.replace("shadow-", "").replace(".jsonl", "")
+            if not isinstance(r, dict):
+                continue
+            r["_day"] = day
             recs.append(r)
     return recs
 
@@ -203,54 +214,83 @@ def reason_class(reason: str) -> str:
 
 
 # --------------------------------------------------------------------------- analysis
-def cohort(recs, generation, sources, shadow_stats):
-    """Canonical cohort: one generation, real human turns only."""
+def _metric(value, maximum):
+    return value if type(value) in (int, float) and 0 <= value <= maximum else None
+
+
+def _model_label(rec, engine):
+    value = rec.get("decision_model")
+    if value is None and engine == "jev":
+        value = rec.get("jev_model")
+    return value if isinstance(value, str) and _MODEL_LABEL.fullmatch(value) else "unknown"
+
+
+def cohort(recs, generation, sources, shadow_stats, engine="jev"):
+    """Use real human turns from exactly one deployment generation and one engine."""
     out = []
     for r in recs:
-        if (r.get("deployment_generation") or shadow_stats.GENERATION_LEGACY) != generation:
+        if shadow_stats.generation_of(r) != generation or shadow_stats.decision_engine(r) != engine:
             continue
         if r.get("platform") != "feishu" or r.get("turn_origin") != "user":
             continue
         if shadow_stats.classify(r, sources).startswith("excluded"):
             continue
-        out.append(r)
+        row = dict(r)
+        expected = _SCORE_KINDS[engine]
+        score_compatible = row.get("score_kind", expected) == expected
+        for field in ("confidence", "p_deepseek", "p_mimo"):
+            row[field] = _metric(row.get(field), 1) if score_compatible else None
+        if row.get("would_execute") not in _ROUTE_LABELS:
+            row["would_execute"] = None
+        out.append(row)
     return out
 
 
 def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sensitivity,
-            with_features, with_longitudinal):
-    res = {"GENERATION": generation}
-    succ = [r for r in rows if r.get("success")]
-    timeouts = [r for r in rows if not r.get("success")
-                and "timeout" in str(r.get("error") or "").lower()]
-    errs = [r for r in rows if not r.get("success") and r not in timeouts]
-    lat = [r["latency_ms"] for r in rows if r.get("latency_ms") is not None]
+            with_features, with_longitudinal, engine="jev"):
+    score_kind = _SCORE_KINDS[engine]
+    attempts = [r for r in rows if r.get("route") != _PRIVACY_FALLBACK]
+    succeeded = [r for r in attempts if r.get("success") is True and r.get("route") in _ROUTE_LABELS]
+    scored = [r for r in succeeded if r.get("score_kind", score_kind) == score_kind]
+    timeouts = sum(1 for r in attempts if r.get("success") is not True
+                   and "timeout" in str(r.get("error") or "").lower())
+    errors = len(attempts) - len(succeeded) - timeouts
+    lat = [v for r in attempts if (v := _metric(r.get("latency_ms"), 2**53 - 1)) is not None]
+    models = dict(collections.Counter(_model_label(r, engine) for r in attempts))
+    latency = {"n": len(lat), "mean": round(statistics.fmean(lat), 1) if lat else None, **quantiles(lat)}
 
-    res.update({
+    res = {
+        "GENERATION": generation,
+        "DECISION_ENGINE": engine,
+        "SCORE_KIND": score_kind,
         "HUMAN_TURNS": len(rows),
+        "DECISION_ATTEMPTS": len(attempts),
+        "PRIVACY_FALLBACKS": len(rows) - len(attempts),
         "SAMPLE_DAYS": len({r["_day"] for r in rows}),
         "DAYS": sorted({r["_day"] for r in rows}),
         "DAY_CONCENTRATION": (round(max(collections.Counter(r["_day"] for r in rows).values()) / len(rows), 4)
                               if rows else None),
-        "SUCCESSFUL_JEV_DECISIONS": len(succ),
-        "JEV_TIMEOUTS": len(timeouts),
-        "JEV_ERRORS": len(errs),
-        "JEV_LATENCY_MS": {"n": len(lat), "mean": round(statistics.fmean(lat), 1) if lat else None,
-                           **quantiles(lat)},
-        "JEV_RESOLVED_VERSION": dict(collections.Counter(r.get("jev_model") for r in rows)),
-    })
+        "SUCCESSFUL_DECISIONS": len(succeeded),
+        "DECISION_TIMEOUTS": timeouts,
+        "DECISION_ERRORS": errors,
+        "DECISION_LATENCY_MS": latency,
+        "DECISION_MODEL_DISTRIBUTION": models,
+    }
+    if engine == "jev":
+        res.update(SUCCESSFUL_JEV_DECISIONS=len(succeeded), JEV_TIMEOUTS=timeouts, JEV_ERRORS=errors,
+                   JEV_LATENCY_MS=latency, JEV_RESOLVED_VERSION=models)
 
-    direct = collections.Counter(r.get("route") for r in succ)
-    policy_dist = collections.Counter(r.get("would_execute") for r in succ)
+    direct = collections.Counter(r["route"] for r in succeeded)
+    policy_dist = collections.Counter(r.get("would_execute") for r in succeeded)
     res["DIRECT_ROUTE_DISTRIBUTION"] = {(k or "null"): v for k, v in direct.items()}
     res["POLICY_ROUTE_DISTRIBUTION"] = {(k or "null"): v for k, v in policy_dist.items()}
-    matrix = collections.Counter((r.get("route") or "null", r.get("would_execute") or "null") for r in succ)
+    matrix = collections.Counter((r["route"], r.get("would_execute") or "null") for r in succeeded)
     res["DIRECT_TO_POLICY_MATRIX"] = {f"{a} -> {b}": v for (a, b), v in sorted(matrix.items())}
 
     reasons = collections.Counter()
     escalation = collections.Counter()
     overrides = replay_matches = replayed = 0
-    for r in succ:
+    for r in scored:
         d = decision_of(r)
         preferred, policy_route = policy.replay(d)
         replayed += 1
@@ -264,7 +304,7 @@ def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sen
             if r.get("route") == "deepseek_flash" and policy_route == "mimo_pro":
                 escalation[reason_class(reason)] += 1
     res["POLICY_OVERRIDE_COUNT"] = overrides
-    res["POLICY_OVERRIDE_RATE"] = round(overrides / len(succ), 4) if succ else None
+    res["POLICY_OVERRIDE_RATE"] = round(overrides / replayed, 4) if replayed else None
     res["OVERRIDE_REASON_COUNTS"] = dict(reasons)
     res["DEEPSEEK_TO_MIMO_OVERRIDE"] = {"total": sum(escalation.values()), "breakdown": dict(escalation)}
     res["POLICY_REPLAY_FIDELITY"] = {
@@ -275,8 +315,8 @@ def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sen
                 "produced the records; treat the override taxonomy as approximate then",
     }
 
-    confs = [r["confidence"] for r in succ if r.get("confidence") is not None]
-    margins = [m for m in (margin_of(r) for r in succ) if m is not None]
+    confs = [r["confidence"] for r in scored if r.get("confidence") is not None]
+    margins = [m for m in (margin_of(r) for r in scored) if m is not None]
     res["CONFIDENCE_DISTRIBUTION"] = {"n": len(confs), **quantiles(confs)}
     res["MARGIN_DISTRIBUTION"] = {"n": len(margins), **quantiles(margins)}
     if confs:
@@ -289,21 +329,21 @@ def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sen
     res["NEAR_THRESHOLD_DEFINITION"] = (f"successful decisions with |confidence-{conf_threshold}| < 0.05 "
                                         f"OR |margin-{margin_threshold}| < 0.05")
     res["NEAR_THRESHOLD_COUNT"] = sum(
-        1 for r in succ
+        1 for r in scored
         if (r.get("confidence") is not None
             and round(abs(float(r["confidence"]) - conf_threshold), 6) < 0.05)
         or (margin_of(r) is not None
             and round(abs(margin_of(r) - margin_threshold), 6) < 0.05))
 
     if with_sensitivity:
-        res["POLICY_SENSITIVITY_TABLE"] = sensitivity(policy, succ)
+        res["POLICY_SENSITIVITY_TABLE"] = sensitivity(policy, scored)
 
     if with_features:
-        res["TASK_FEATURE_BREAKDOWN"] = feature_breakdown(succ)
+        res["TASK_FEATURE_BREAKDOWN"] = feature_breakdown(succeeded)
         res["TASK_FEATURE_MULTILABEL"] = True
 
     if with_longitudinal:
-        res.update(longitudinal(rows))
+        res.update(longitudinal(attempts))
 
     res["QUALITY_GROUND_TRUTH_AVAILABLE"] = "NO"
     res["QUALITY_GROUND_TRUTH_NOTE"] = ("confidence, margin, task features and would_execute are model "
@@ -400,7 +440,7 @@ def longitudinal(rows):
         "CONFIDENCE_VOLATILITY_MEDIAN": quantiles(conf_d)["p50"],
         "MARGIN_VOLATILITY_MEDIAN": quantiles(margin_d)["p50"],
         "LONGITUDINAL_SAMPLE": "INSUFFICIENT" if (len(sess) < 5 or max(sizes.values(), default=0) < 3) else "AVAILABLE",
-        "LONGITUDINAL_NOTE": "never mixes generations into a sequence",
+        "LONGITUDINAL_NOTE": "sequences cover observed decision attempts within one generation and engine",
     }
 
 
@@ -573,7 +613,9 @@ def signal_inventory(db_path: pathlib.Path) -> dict:
 
 # --------------------------------------------------------------------------- cli
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="JEV routing-quality aggregates (read only)")
+    ap = argparse.ArgumentParser(description="Shadow routing-quality aggregates (read only)")
+    ap.add_argument("--engine", default="jev", choices=(*_SCORE_KINDS, "all", "unknown"),
+                    help="decision engine to analyse (default: jev), or all/unknown for record counts only")
     ap.add_argument("--generation", default=None,
                     help="deployment generation to analyse, or 'all' for record counts only")
     ap.add_argument("--log-dir", default=os.environ.get("JEV_LOG_DIR")
@@ -592,7 +634,8 @@ def main(argv=None) -> int:
     ap.add_argument("--outcome-aggregate", default=None,
                     help="optional privacy-safe outcome-signal aggregate from tools/outcome_signals.py; "
                          "adds a correlation view without changing any other output")
-    ap.add_argument("--state-db", default=str(pathlib.Path(os.environ.get("HERMES_HOME") or "/opt/data") / "state.db"))
+    ap.add_argument("--state-db", default=os.environ.get("HERMES_STATE_DB")
+                    or str(pathlib.Path(os.environ.get("HERMES_HOME") or "/opt/data") / "state.db"))
     ap.add_argument("--contamination-ledger", default=None)
     ap.add_argument("--json", default=None, help="write the aggregate JSON here (never inside the deployment)")
     args = ap.parse_args(argv)
@@ -608,35 +651,48 @@ def main(argv=None) -> int:
     if not recs:
         print(f"no shadow telemetry found under {logdir.name}/", file=sys.stderr)
         return 2
-    gens = collections.Counter(r.get("deployment_generation") or shadow_stats.GENERATION_LEGACY for r in recs)
-    sources = shadow_stats.session_sources()
-
-    out = {"RECORDS_TOTAL": len(recs), "GENERATION_DISTRIBUTION": dict(gens),
+    engine_counts_by_generation = collections.defaultdict(collections.Counter)
+    for r in recs:
+        engine_counts_by_generation[shadow_stats.generation_of(r)][shadow_stats.decision_engine(r)] += 1
+    selected = recs if args.engine == "all" else [
+        r for r in recs if shadow_stats.decision_engine(r) == args.engine
+    ]
+    gens = collections.Counter(shadow_stats.generation_of(r) for r in selected)
+    configured_routes = args.available_routes.replace(",", " ").split()
+    available = tuple(route for route in configured_routes if route in _ROUTE_LABELS) if configured_routes else None
+    out = {"RECORDS_TOTAL": len(selected), "GENERATION_DISTRIBUTION": dict(gens),
+           "DECISION_ENGINE": args.engine,
+           "ENGINE_DISTRIBUTION_BY_GENERATION": {g: dict(c) for g, c in engine_counts_by_generation.items()},
            "THRESHOLDS_IN_EFFECT": {"confidence": args.confidence_threshold,
                                     "margin": args.margin_threshold,
-                                    "available_routes": [x for x in args.available_routes.replace(",", " ").split() if x]}}
+                                    "available_routes": list(available or ())}}
 
     if args.generation in (None, "all"):
         out["GENERATION_SEPARATION_REQUIRED"] = True
-        out["ROUTING_FIGURES"] = ("WITHHELD: routing-policy figures are only comparable inside one deployment "
-                                 "generation; pass --generation <name>")
-        if args.generation is None and len(gens) == 1:
+        if args.generation is None and len(gens) == 1 and args.engine in _SCORE_KINDS:
             args.generation = next(iter(gens))
             out["ROUTING_FIGURES"] = f"single generation present; analysed {args.generation}"
-        if args.generation == "all":
-            print(json.dumps(out, indent=2))
-            return 0
-
+    if args.generation == "all" or args.engine not in _SCORE_KINDS:
+        if args.generation not in (None, "all"):
+            if args.generation not in gens:
+                print(f"generation not present for engine {args.engine}; found {sorted(gens)}", file=sys.stderr)
+                return 2
+            out["RECORDS_TOTAL"] = gens[args.generation]
+            out["GENERATION_DISTRIBUTION"] = {args.generation: gens[args.generation]}
+        out["ROUTING_FIGURES"] = "WITHHELD: select one known decision engine and one deployment generation"
+        print(json.dumps(out, indent=2))
+        return 0
     if args.generation not in gens:
-        print(f"generation {args.generation!r} not present; found {sorted(gens)}", file=sys.stderr)
+        print(f"select a generation for engine {args.engine}; found {sorted(gens)}", file=sys.stderr)
         return 2
 
-    rows = cohort(recs, args.generation, sources, shadow_stats)
+    shadow_stats.DB = args.state_db
+    sources = shadow_stats.session_sources()
+    rows = cohort(selected, args.generation, sources, shadow_stats, engine=args.engine)
     if not rows:
-        print(f"no real human turns for generation {args.generation}", file=sys.stderr)
+        print(f"no real human turns in generation {args.generation} for engine {args.engine}", file=sys.stderr)
         return 2
 
-    available = tuple(x for x in args.available_routes.replace(",", " ").split() if x) or None
     try:
         policy = Policy(pathlib.Path(args.runtime_root), args.confidence_threshold,
                         args.margin_threshold, available)
@@ -647,7 +703,7 @@ def main(argv=None) -> int:
                             else "repository checkout",
                             "shadow_module_digest_16": policy.source_digest}
     out["COHORT"] = analyse(rows, policy, args.confidence_threshold, args.margin_threshold,
-                            args.generation, args.sensitivity, args.features, args.longitudinal)
+                            args.generation, args.sensitivity, args.features, args.longitudinal, engine=args.engine)
 
     if args.contamination_ledger:
         try:
@@ -668,8 +724,14 @@ def main(argv=None) -> int:
     if args.signals:
         out["OUTCOME_SIGNAL_INVENTORY"] = signal_inventory(pathlib.Path(args.state_db))
     if args.outcome_aggregate:
-        out["OUTCOME_CORRELATION"] = outcome_correlation(
-            pathlib.Path(args.outcome_aggregate), out.get("COHORT") or {}, args.generation)
+        if args.engine == "jev" and set(engine_counts_by_generation[args.generation]) == {"jev"}:
+            out["OUTCOME_CORRELATION"] = outcome_correlation(
+                pathlib.Path(args.outcome_aggregate), out["COHORT"], args.generation)
+        else:
+            out["OUTCOME_CORRELATION"] = {
+                "status": "WITHHELD_ENGINE_COVERAGE",
+                "note": "the outcome aggregate has generation-level coverage without decision engine attribution",
+            }
 
     payload = json.dumps(out, indent=2, sort_keys=True, default=str)
     if args.json:

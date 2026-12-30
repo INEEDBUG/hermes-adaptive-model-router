@@ -8,7 +8,7 @@
 
 为 **Hermes Agent v1.1.2**（`d8778557`）和旧版 **v0.21.5** 提供各自的补丁。自动切换模型仍处于关闭状态。
 
-> **数据边界**　下方安装示例显式关闭采集，默认允许的平台列表为空。开启影子采集后，符合条件的消息会经过脱敏和截断，再将片段发送给 **TypeSafe JEV**。
+> **数据边界**　下方安装示例显式关闭采集，默认允许的平台列表为空。开启影子采集后，所选的 HTTP 引擎可能收到每个合格回合最多 1,200 字符的脱敏片段。`rules` 只使用本地特征。
 
 [离线试用](#离线试用) · [启用影子采集](#启用影子采集) · [生产验证证据](#生产验证证据) · [停止采集](#停止采集)
 
@@ -16,7 +16,7 @@
 | --- | --- |
 | 用户在允许的平台上发送符合条件的消息 | 核对回合来源，消息通过隐私检查后，将一次路由观测加入队列。v1.1.2 仅放行经核验的实时飞书消息。 |
 | 子代理、内部通知、后台审查或续接回合使用同一平台 | 在构建路由摘要前拒绝该回合。来源缺失或未知时也拒绝。 |
-| JEV 超时、出错或队列已满 | 丢弃决策或样本，网关继续执行该回合。 |
+| 所选引擎超时、出错或队列已满 | 丢弃建议或样本，网关仍使用已配置的模型处理该回合。 |
 
 ## 离线试用
 
@@ -65,7 +65,7 @@ python3 tests/test_state.py
 
    [安装器](tools/install_plugin.sh)会复制插件，在缺少 `JEV_ROUTER_ROOT` 时添加该值，并使用 `PATH` 中的 `hermes` CLI 将 `jev-shadow-router` 合并到 `plugins.enabled`。修改已有的 `.env` 或 `config.yaml` 前会先备份，相应备份失败则停止。安装器默认以 `shadow` 初始化新的状态文件，所以上例显式传入 `--state-mode off`。重复安装时，已有的 `mode.json` 和 `KILL` 文件逐字节保留。重启前请确认当前运行模式。
 
-3. **配置并启动影子采集。** 照[配置样例](examples/config.example.env)设置目标网关的环境变量或 `.env`。配置 `TYPESAFE_API_KEY`，在 `JEV_AVAILABLE_ROUTES` 中仅列出已验证的路由。v1.1.2 如获准采集飞书消息，将 `JEV_ALLOWED_PLATFORMS` 设为 `feishu`。保持采集关闭并[检查 JEV 访问](#检查-jev-访问)。通过后重启网关以加载插件和配置，再预览并开启影子采集。
+3. **配置并启动影子采集。** 按[配置样例](examples/config.example.env)设置网关进程环境或 Hermes 的 `.env`。要试用 Flash 影子采集，将 `JEV_DECISION_ENGINE` 设为 `deepseek_flash`，并配置 `DEEPSEEK_API_KEY`。在 `JEV_AVAILABLE_ROUTES` 中仅列出已验证的执行路由。v1.1.2 如获准采集飞书消息，将 `JEV_ALLOWED_PLATFORMS` 设为 `feishu`。在采集关闭时重启网关以加载配置，再预览并开启影子采集。
 
    ```bash
    python3 tools/init_state.py --dry-run
@@ -74,11 +74,30 @@ python3 tests/test_state.py
 
    v1.1.2 请由真人实时发送一条飞书测试消息，在 `$HERMES_HOME/logs/router` 或配置的 `JEV_LOG_DIR` 中检查影子遥测。可运行 `python3 tools/shadow_stats.py` 查看汇总。
 
+### 选择决策引擎
+
+`JEV_DECISION_ENGINE` 每次只设一个值。四种引擎都只在影子模式下生成建议，网关仍使用已配置的模型处理请求。
+
+| 引擎 | 配置和请求去向 |
+| --- | --- |
+| `jev` | 未设置时的默认值。使用 `TYPESAFE_API_KEY` 和 `JEV_MODEL` 别名访问 TypeSafe JEV。 |
+| `deepseek_flash` | 从网关进程环境或同一个 Hermes `.env` 读取 `DEEPSEEK_API_KEY`。固定请求 `https://api.deepseek.com/chat/completions` 的 `deepseek-flash`，禁用思考并返回 JSON 分类。 |
+| `rules` | 只读本地结构化特征，无 HTTP 请求。 |
+| `local` | 使用已有的 OpenAI 兼容聊天服务。显式配置 `JEV_LOCAL_BASE_URL=http://127.0.0.1:<port>/v1` 和 `JEV_LOCAL_MODEL`。插件通过回环地址直连，无需代理或远端 API 密钥。选择此引擎前需自行准备推理服务。 |
+
+切换引擎时先运行 `python3 tools/init_state.py --mode off`，再修改配置并重启网关，最后按需恢复影子采集。引擎出错时网关照常用原模型处理回合，路由器不会改用其他引擎生成建议。
+
+新建的影子状态会绑定所选引擎。配置丢失或更换引擎导致绑定不匹配时，采集自动关闭。飞书上的 Flash 和本机 HTTP 引擎要求使用本分支的 v1.1.2 补丁，仅读取当前 WebSocket 事件中可核验的纯文本。引用上下文、附件和重放消息不参与分类。
+
+用 `python3 tools/shadow_stats.py --engine deepseek_flash` 查看 Flash 的建议、耗时、错误和用量。质量分析工具 `tools/routing_quality.py` 默认选择历史 JEV 记录，分析其他引擎时也要指定 `--engine`。模型自评和规则分数不能代表实际任务成功率。
+
 ### 检查 JEV 访问
+
+此工具只检查 `jev` 引擎。Flash 使用独立的凭据和接口。
 
 运行 `python3 tools/check_jev_access.py` 查询 TypeSafe 的模型列表。要同时验证路由请求，运行 `python3 tools/check_jev_access.py --synthetic`。该命令会额外发送一次固定的合成请求，可能消耗额度。两种检查均可在真实消息采集关闭时运行。
 
-如果返回 `http_403_organization_deactivated`，请保持采集关闭，等 TypeSafe 恢复组织状态后再次验证路由请求。更换模型无法解决此错误。影子进程遇到此类拒绝会停止发送后续样本，包括已排队的样本。排障后需重启网关才能解除该进程内的暂停，磁盘上的采集开关不会自动改变。
+如果返回 `http_403_organization_deactivated`，请保持采集关闭，等 TypeSafe 恢复组织状态后再次验证路由请求。更换模型无法解决此错误。影子进程遇到此类拒绝会停止发送后续 JEV 样本，包括已排队的 JEV 样本。排障后需重启网关才能解除该进程内的暂停，磁盘上的采集开关不会自动改变。
 
 ### 运行时配置
 
@@ -88,9 +107,10 @@ python3 tests/test_state.py
 | --- | --- | --- |
 | `JEV_ALLOWED_PLATFORMS` | 空 | 消息平台允许列表。为空时拒绝所有回合。 |
 | `JEV_AVAILABLE_ROUTES` | 空 | 此部署已验证的路由。为空时记录 `would_execute: null`。 |
-| `JEV_MODEL` | `jev-latest` | JEV 模型别名。 |
+| `JEV_DECISION_ENGINE` | `jev` | 从 `jev`、`deepseek_flash`、`rules`、`local` 中选择一个。 |
+| `JEV_MODEL` | `jev-latest` | `jev` 引擎的模型别名。 |
 | `JEV_MIN_CONFIDENCE` / `JEV_MIN_MARGIN` | `0.65` / `0.15` | 模拟决策的阈值。置信度或前两名概率差太低时，优先推荐能力更强的路由。 |
-| `JEV_TIMEOUT_SECONDS` | `3` | JEV 请求超时。 |
+| `JEV_TIMEOUT_SECONDS` | `3` | HTTP 决策请求超时。 |
 | `JEV_INTERNAL_MARKERS` | 空 | 可选的异常标记。匹配时可以否决某条消息，无法放行回合。 |
 | `JEV_STATE_DIR` / `JEV_LOG_DIR` | `$HERMES_HOME/jev_router/state` / `$HERMES_HOME/logs/router` | 分别存放运行时控制文件和遥测。 |
 
@@ -108,8 +128,8 @@ touch "$HERMES_HOME/jev_router/state/KILL"
 
 ## 发送和记录的数据
 
-- **发送给 TypeSafe JEV。** 只有 `pre_api_request` 钩子负责放行。它同时检查平台允许列表并要求 `turn_origin == "user"`。符合条件的回合首次调用时，插件用脱敏、截断后的消息片段、任务和风险标志及已配置的路由构建摘要。摘要不包含会话历史、记忆、工具输出和文件内容。检测到受识别的私钥材料时，改为记录本地隐私回退事件，停止发送。基于模式的脱敏无法保证保密。
-- **本地遥测。** JEV 调用通过有界的后台队列执行。影子记录包含路由概率、耗时、错误、任务特征、`actual_model` 和 `would_execute`。拒绝计数仅包含 `date`、`platform`、`turn_origin`、`reason` 和 `count`。四个结果钩子只为路由钩子已经放行的回合记录结构化执行事实，无法放行额外回合或切换服务商。
+- **决策输入。** `pre_api_request` 仍只放行允许列表上的平台，且要求 `turn_origin == "user"`。使用 HTTP 引擎时，每个合格真人回合最多发出一次额外请求，远端请求可能收费。输入包括当前回合最多 1,200 字符的脱敏片段和相关任务特征，排除会话历史、记忆、工具输出和文件内容。识别到私钥材料时只记录本地隐私事件，并阻止发送。
+- **本地遥测。** 影子记录用 `decision_engine`、`decision_model` 和 `score_kind` 标记建议，同时记录实际使用的模型和模拟路由。Flash 和本地模型的分数属于未校准的模型自评（`self_report`），规则分数属于启发式评分。汇总时须与 JEV 准确率分开统计。拒绝计数仍不含消息内容。
 - **汇总统计。** [影子统计工具](tools/shadow_stats.py)汇总路由分布、置信度、概率差、延迟、失败和摘要大小区间。只有会话能在 Hermes 会话数据库中找到，且来源是真实消息平台，记录才计入生产流量。手动测试、CLI 单次会话和故障注入会单独列出。
 
 [架构](docs/architecture.md) · [隐私模型](docs/privacy-model.md) · [结果信号](docs/privacy-safe-outcome-signals.md) · [安全策略](SECURITY.md)
@@ -131,7 +151,7 @@ touch "$HERMES_HOME/jev_router/state/KILL"
 
 ## 开发与验证
 
-[CI 工作流](.github/workflows/ci.yml)运行离线测试、源码契约检查、部署演练、状态初始化预览、工作区和 Git 历史的密钥扫描。扫描发现问题时返回 `1`，扫描不完整时返回 `3`。已发布的验证计数包括 39 项离线路由检查、37 项真人回合边界检查、26 项停止开关检查、24 项扫描器检查和 36 项安装器检查。显式设置 `RUN_LIVE_TESTS=1` 并配置凭据后，路由测试组增加到 46 项。单有凭据不会触发在线测试。
+[CI 工作流](.github/workflows/ci.yml)运行离线测试、源码契约检查、部署演练、状态初始化预览、工作区和 Git 历史的密钥扫描。扫描发现问题时返回 `1`，扫描不完整时返回 `3`。早期发布的验证计数包括 39 项离线路由检查、37 项真人回合边界检查、26 项停止开关检查、24 项扫描器检查和 36 项安装器检查。历史的 JEV 在线检查要求同时设置 `RUN_LIVE_TESTS=1` 并配置 TypeSafe 凭据。CI 离线运行决策检查。
 
 可从[插件钩子](plugin/__init__.py)、[路由配置](router/config.py)和[合成配置样例](examples/config.example.env)开始阅读。[部署评审](docs/deployment-review-2026-10-06.md)记录钩子契约、演练和验收证据。
 

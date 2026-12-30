@@ -154,6 +154,7 @@ def _probe(tmp):
     os.environ.update({'JEV_LOG_DIR': str(tmp / 'logs'), 'JEV_STATE_DIR': str(state_dir),
                        'HERMES_HOME': str(tmp / 'home'), 'HERMES_ENV_PATH': str(tmp / 'home' / '.env'),
                        'JEV_ROUTER_ROOT': str(ROOT), 'JEV_SKIP_COUNTER_PATH': str(tmp / 'skips.json'),
+                       'JEV_DECISION_ENGINE': 'jev',
                        'ROUTER_MODE': 'shadow', 'JEV_ALLOWED_PLATFORMS': 'feishu'})
     os.environ.pop('JEV_AUTO_APPROVED', None)
     sys.path.insert(0, str(ROOT))

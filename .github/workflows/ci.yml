@@ -30,6 +30,11 @@ jobs:
       - name: access diagnostics and disabled-organization handling (offline)
         run: python3 tests/test_jev_access.py
 
+      - name: engine isolation and shadow metrics (offline)
+        run: |
+          python3 tests/test_decision_engines.py
+          python3 tests/test_shadow_engines.py
+
       - name: kill-switch resolver tests
         run: python3 tests/test_state.py
 

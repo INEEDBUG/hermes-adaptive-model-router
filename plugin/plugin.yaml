@@ -4,7 +4,7 @@ name: jev-shadow-router
 # 0.3.0 is the deployed, canary-validated telemetry generation and stays untagged: it is released
 # nowhere, and no milestone creates a tag.
 version: "0.3.0"
-description: "Shadow-only routing observer: asks a TypeSafe JEV routing service for a route decision once per user turn, logs the decision and never changes the executing model."
+description: "Shadow observer with selectable JEV, DeepSeek Flash, local rules or loopback model. Never switches the executing model."
 author: "hermes-adaptive-model-router contributors"
 kind: standalone
 hooks:

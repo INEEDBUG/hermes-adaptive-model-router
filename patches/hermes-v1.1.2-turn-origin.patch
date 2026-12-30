@@ -37,25 +37,80 @@ diff --git a/agent/turn_api_request.py b/agent/turn_api_request.py
              request_messages = api_kwargs.get("messages")
              if not isinstance(request_messages, list):
                  request_messages = api_kwargs.get("input")
-@@ -87,6 +89,7 @@
+@@ -85,32 +87,34 @@
+             # ``request_messages``/``conversation_history`` are raw langfuse passthroughs.
+             # Anthropic (``system``) and Responses/Codex (``instructions``) move the system
              # prompt out of messages; pass it for observability.
-             _invoke_hook(
-                 "pre_api_request",
-+                turn_origin=_turn_origin.current(agent),
-                 task_id=effective_task_id,
-                 turn_id=turn_id,
-                 api_request_id=api_request_id,
+-            _invoke_hook(
+-                "pre_api_request",
+-                task_id=effective_task_id,
+-                turn_id=turn_id,
+-                api_request_id=api_request_id,
+-                session_id=agent.session_id or "",
+-                user_message=original_user_message,
+-                conversation_history=list(messages),
+-                platform=agent.platform or "",
+-                model=agent.model,
+-                provider=agent.provider,
+-                base_url=agent.base_url,
+-                api_mode=agent.api_mode,
+-                api_call_count=api_call_count,
+-                retry_count=retry_count,
+-                request_messages=list(request_messages) if isinstance(request_messages, list) else [],
+-                system_prompt=_system_prompt_for_hooks(api_kwargs, request_messages),
+-                message_count=len(api_messages),
+-                tool_count=len(request_tools(agent, agent.tools) or []),
+-                approx_input_tokens=approx_tokens,
+-                request_char_count=total_chars,
+-                max_tokens=agent.max_tokens,
+-                started_at=api_start_time,
+-                middleware_trace=list(_llm_middleware_trace),
+-                request=agent._api_request_payload_for_hook(api_kwargs),
+-            )
++            with _turn_origin.request_hook(agent):
++                _invoke_hook(
++                    "pre_api_request",
++                    turn_origin=_turn_origin.current(agent),
++                    task_id=effective_task_id,
++                    turn_id=turn_id,
++                    api_request_id=api_request_id,
++                    session_id=agent.session_id or "",
++                    user_message=original_user_message,
++                    conversation_history=list(messages),
++                    platform=agent.platform or "",
++                    model=agent.model,
++                    provider=agent.provider,
++                    base_url=agent.base_url,
++                    api_mode=agent.api_mode,
++                    api_call_count=api_call_count,
++                    retry_count=retry_count,
++                    request_messages=list(request_messages) if isinstance(request_messages, list) else [],
++                    system_prompt=_system_prompt_for_hooks(api_kwargs, request_messages),
++                    message_count=len(api_messages),
++                    tool_count=len(request_tools(agent, agent.tools) or []),
++                    approx_input_tokens=approx_tokens,
++                    request_char_count=total_chars,
++                    max_tokens=agent.max_tokens,
++                    started_at=api_start_time,
++                    middleware_trace=list(_llm_middleware_trace),
++                    request=agent._api_request_payload_for_hook(api_kwargs),
++                )
+     except Exception:
+         pass
+
 diff --git a/agent/turn_origin.py b/agent/turn_origin.py
 new file mode 100644
 --- /dev/null
 +++ b/agent/turn_origin.py
-@@ -0,0 +1,165 @@
-+"""JEV's explicit origin for the turn-scoped API request hook."""
+@@ -0,0 +1,220 @@
++"""Closed, turn-scoped provenance and verified Feishu text for routing."""
 +
 +from contextlib import contextmanager
 +from contextvars import ContextVar
-+from dataclasses import dataclass
++from dataclasses import dataclass, field
++import json
 +import logging
++import re
 +
 +logger = logging.getLogger(__name__)
 +
@@ -80,53 +135,85 @@ new file mode 100644
 +}
 +_HINT = ContextVar("jev_gateway_turn_origin_hint", default=None)
 +_ACTIVE = ContextVar("jev_turn_origin", default=None)
++_CLAIM_MIXED_OR_RESUMED = ContextVar("jev_claim_mixed_or_resumed", default=False)
++_REQUEST_HOOK = ContextVar("jev_request_hook", default=None)
 +
 +
 +@dataclass(frozen=True)
 +class FeishuReceipt:
-+    message_id: str
-+    chat_id: str
-+    user_id: str
++    identity: tuple[str, str, str]
++    text: str = field(repr=False)
++
++
++@dataclass
++class _RequestScope:
++    agent: object
++    open: bool = True
 +
 +
 +def _normalized_event_identity(event):
-+    try:
-+        source = event.source
-+        message_id, chat_id, user_id = event.message_id, source.chat_id, source.user_id
-+        if (source.platform.value == "feishu" and source.is_bot is False
-+                and event.internal is False and event.allow_gateway_control is True
-+                and not event.inherit_channel_pin and not event.voice_consult
-+                and event.turn_origin() is None and all((message_id, chat_id, user_id))):
-+            return FeishuReceipt(str(message_id), str(chat_id), str(user_id))
-+    except (AttributeError, TypeError, ValueError):
-+        pass
++    source = event.source
++    message_id, chat_id, user_id = event.message_id, source.chat_id, source.user_id
++    if (source.platform.value == "feishu" and source.is_bot is False
++            and event.internal is False and event.allow_gateway_control is True
++            and not event.inherit_channel_pin and not event.voice_consult
++            and getattr(event, "user_id", None) in (None, user_id)
++            and event.turn_origin() is None and all((message_id, chat_id, user_id))
++            and event.message_type.value == "text"
++            and not any(getattr(event, field, None) for field in (
++                "media_urls", "media_types", "media_text_inlined", "media_filenames",
++            ))):
++        return str(message_id), str(chat_id), str(user_id)
 +    return None
 +
 +
 +def feishu_admission_receipt(event):
-+    """Verify the official adapter's receive_v1 envelope while it still exists."""
-+    identity = _normalized_event_identity(event)
-+    if identity is None:
++    """Capture authenticated WebSocket text from the official adapter's receive_v1 event."""
++    if event is None:
 +        return None
 +    try:
-+        raw = event.raw_message
-+        if getattr(getattr(raw, "header", None), "event_type", None) != "im.message.receive_v1":
++        if (identity := _normalized_event_identity(event)) is None:
 +            return None
-+        payload = raw.event
-+        sender = payload.sender
++        from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
++
++        raw = event.raw_message
++        if not isinstance(raw, P2ImMessageReceiveV1) or raw.header.event_type != "im.message.receive_v1":
++            return None
++        message_id, chat_id, user_id = identity
++        sender, message = raw.event.sender, raw.event.message
 +        sender_id = sender.sender_id
-+        message = payload.message
-+        if (sender.sender_type == "user"
-+                and identity.user_id in (getattr(sender_id, "user_id", None), getattr(sender_id, "open_id", None))
-+                and identity.chat_id == message.chat_id and identity.message_id == message.message_id):
-+            return identity
++        if (sender.sender_type != "user"
++                or user_id not in (getattr(sender_id, "user_id", None), getattr(sender_id, "open_id", None))
++                or chat_id != message.chat_id or message_id != message.message_id
++                or message.message_type != "text" or not isinstance(message.content, str)):
++            return None
++        fields = json.loads(message.content, object_pairs_hook=tuple)
++        if not isinstance(fields, tuple) or len(fields) != 1:
++            return None
++        key, text = fields[0]
++        if key != "text" or not isinstance(text, str):
++            return None
++        # A bare mention has no authored request, even when the adapter adds a directive for it.
++        if not re.sub(r"(?<!\S)@_user_\d+(?!\w)", "", text).strip():
++            return None
++        return FeishuReceipt(identity, text)
 +    except Exception:
 +        logger.debug("JEV Feishu receipt could not be verified", exc_info=True)
-+    return None
++        return None
 +
 +
-+def gateway_hint(event, *, inbound_message_id, display_kind, scheduled_heartbeat) -> str:
-+    """Classify only this dispatch, before any turn rewrites or API assembly."""
++@contextmanager
++def bind_admission_claim(*, mixed_or_resumed: bool):
++    """Fence in-memory receipts when the claim joins rows or resumes earlier work."""
++    token = _CLAIM_MIXED_OR_RESUMED.set(mixed_or_resumed)
++    try:
++        yield
++    finally:
++        _CLAIM_MIXED_OR_RESUMED.reset(token)
++
++
++def gateway_hint(event, *, inbound_message_id, display_kind, scheduled_heartbeat) -> str | FeishuReceipt:
++    """Classify only this dispatch, before any API assembly."""
 +    try:
 +        from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS
 +
@@ -135,22 +222,22 @@ new file mode 100644
 +                or (event is not None and (event.internal or event.inherit_channel_pin
 +                                            or event.voice_consult or event.turn_origin() is not None))):
 +            return "internal_notification"
-+        if display_kind or not inbound_message_id or event is None:
++        if _CLAIM_MIXED_OR_RESUMED.get() or display_kind or not inbound_message_id or event is None:
 +            return UNKNOWN
 +        receipt = event._admission_raw
 +        if not isinstance(receipt, FeishuReceipt):
 +            receipt = feishu_admission_receipt(event)
-+        if (receipt is not None and receipt.message_id == str(inbound_message_id)
-+                and receipt == _normalized_event_identity(event)):
-+            return "user"
++        if (receipt is not None and receipt.identity[0] == str(inbound_message_id)
++                and receipt.identity == _normalized_event_identity(event)):
++            return receipt
 +    except Exception:
 +        logger.debug("JEV gateway turn origin could not be verified", exc_info=True)
 +    return UNKNOWN
 +
 +
 +@contextmanager
-+def bind_gateway_hint(agent, origin):
-+    token = _HINT.set((agent, origin))
++def bind_gateway_hint(agent, hint):
++    token = _HINT.set((agent, hint))
 +    try:
 +        yield
 +    finally:
@@ -191,7 +278,7 @@ new file mode 100644
 +    message = user_message if isinstance(user_message, dict) else {"role": "user", "content": user_message}
 +    if is_compaction_summary_message(message) or is_compression_continuation_marker(message):
 +        return "compaction_continuation"
-+    return "user" if hint == "user" else UNKNOWN
++    return "user" if platform == "feishu" and isinstance(hint, FeishuReceipt) else UNKNOWN
 +
 +
 +@contextmanager
@@ -205,7 +292,8 @@ new file mode 100644
 +    except Exception:
 +        logger.debug("JEV turn origin could not be verified", exc_info=True)
 +        origin = UNKNOWN
-+    token = _ACTIVE.set((agent, origin))
++    text = hint.text if origin == "user" else None
++    token = _ACTIVE.set((agent, origin, text))
 +    try:
 +        yield origin
 +    finally:
@@ -215,6 +303,26 @@ new file mode 100644
 +def current(agent):
 +    active = _ACTIVE.get()
 +    return active[1] if active is not None and active[0] is agent else UNKNOWN
++
++
++@contextmanager
++def request_hook(agent):
++    """Limit verified text to this callback and expire copies of its thread context."""
++    scope = _RequestScope(agent)
++    token = _REQUEST_HOOK.set(scope)
++    try:
++        yield
++    finally:
++        scope.open = False
++        _REQUEST_HOOK.reset(token)
++
++
++def verified_feishu_text() -> str | None:
++    """Read the currently executing request's live Feishu text, if verified."""
++    scope, active = _REQUEST_HOOK.get(), _ACTIVE.get()
++    if scope is not None and scope.open and active is not None and scope.agent is active[0] and active[1] == "user":
++        return active[2]
++    return None
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
@@ -236,12 +344,20 @@ diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
-@@ -910,10 +910,12 @@
+@@ -909,11 +909,19 @@
+                        if ref.session_id in self.rotated_owners else ref.session_id)
                  self._wake_full_fifo(SessionRef(self.profile_id, sid))
          raw = getattr(event, 'raw_message', None)
+-        opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
 +        from agent.turn_origin import feishu_admission_receipt
-         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
-+        feishu_receipt = feishu_admission_receipt(event) if not opted and rewrite is None else None
++        from gateway.session_private_reply import asked_privately
++        adapter = self.runner._adapter_for_source(source)
++        opted = callable(getattr(type(adapter), 'claim_admission_turn', None))
++        feishu_receipt = None
++        if not opted and rewrite is None:
++            feishu_receipt = feishu_admission_receipt(event)
++            if feishu_receipt is not None and asked_privately(adapter, payload):
++                feishu_receipt = None
          return await tracked_write(self, partial(
              self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
              request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
@@ -250,21 +366,20 @@ diff --git a/gateway/session_authority.py b/gateway/session_authority.py
              then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
              refused=refused)
 
-@@ -1917,6 +1919,14 @@
+@@ -1916,8 +1924,12 @@
+
      async def _run_claimed(self, ref, live, row, *, resume=None):
          """Execute and settle one claimed admission; False when the drain must stop after it."""
++        from agent.turn_origin import bind_admission_claim
          from gateway.session_settlement_recovery import run_claimed_admission
-+        if resume is not None or row.get('batch_ids'):
-+            # A claimed batch may combine people with producer messages. The head's
-+            # live inbound proof only describes that one row, never the combined prompt.
-+            from agent.turn_origin import FeishuReceipt
-+            with self._raw_lock:
-+                admission_id = row['admission_id']
-+                if isinstance(self.admission_raw.get(admission_id), FeishuReceipt):
-+                    del self.admission_raw[admission_id]
-         return await run_claimed_admission(self, ref, live, row, resume=resume)
+-        return await run_claimed_admission(self, ref, live, row, resume=resume)
++        # A claim can start before its admitting process publishes the receipt.
++        # Fence the whole claim instead of racing publication by deleting that slot.
++        with bind_admission_claim(mixed_or_resumed=resume is not None or bool(row.get('batch_ids'))):
++            return await run_claimed_admission(self, ref, live, row, resume=resume)
 
      @staticmethod
+     async def _run_deferred_reset(route, reset):
 diff --git a/hermes_cli/oneshot.py b/hermes_cli/oneshot.py
 --- a/hermes_cli/oneshot.py
 +++ b/hermes_cli/oneshot.py

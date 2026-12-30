@@ -12,7 +12,7 @@ import ast
 import asyncio
 import json
 from contextlib import ExitStack, nullcontext, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 import os
@@ -35,6 +35,18 @@ FILES = (
 )
 HERMES_ROOT = None
 
+AUTHORED = "What does this mean?"
+MODEL_INPUT = (
+    '[Replying to: "fixture prior message"]\n\n'
+    "[System note: fixture local instructions]\n\n"
+    "fixture plugin rewrite"
+)
+SDK_EVENT_MODULE = "lark_oapi.api.im.v1.model.p2_im_message_receive_v1"
+
+
+class P2ImMessageReceiveV1(SimpleNamespace):
+    """Offline stand-in for the SDK type that the Feishu WebSocket dispatcher instantiates."""
+
 
 def load_function(path, name, *, owner=None, **dependencies):
     """Execute the selected upstream function without booting the Hermes gateway."""
@@ -47,7 +59,10 @@ def load_function(path, name, *, owner=None, **dependencies):
     return scope[name]
 
 
-def event(*, sender_type="user", event_type="im.message.receive_v1", is_bot=False):
+def event(*, sender_type="user", event_type="im.message.receive_v1", is_bot=False,
+          body=None, raw_type="text", raw_class=P2ImMessageReceiveV1):
+    if body is None:
+        body = json.dumps({"text": AUTHORED})
     source = SimpleNamespace(
         platform=SimpleNamespace(value="feishu"), profile="", chat_id="oc_fixture",
         thread_id=None, user_id="ou_fixture", is_bot=is_bot,
@@ -55,11 +70,13 @@ def event(*, sender_type="user", event_type="im.message.receive_v1", is_bot=Fals
     return SimpleNamespace(
         source=source, message_id="om_fixture", internal=False, inherit_channel_pin=False,
         voice_consult=False, allow_gateway_control=True, turn_origin=lambda: None, _admission_raw=None,
-        raw_message=SimpleNamespace(
+        message_type=SimpleNamespace(value="text"), media_urls=[],
+        raw_message=raw_class(
             header=SimpleNamespace(event_type=event_type),
             event=SimpleNamespace(
                 sender=SimpleNamespace(sender_type=sender_type, sender_id=SimpleNamespace(open_id=source.user_id)),
-                message=SimpleNamespace(chat_id=source.chat_id, message_id="om_fixture"),
+                message=SimpleNamespace(chat_id=source.chat_id, message_id="om_fixture",
+                                        message_type=raw_type, content=body),
             ),
         ),
     )
@@ -101,6 +118,10 @@ class Origin112Tests(unittest.TestCase):
         self.context.enter_context(patch.dict(sys.modules))
         for name in ("agent", "approval", "gateway", "hermes_cli", "session_rules"):
             self.module(name, __path__=[])
+        for package in ("lark_oapi", "lark_oapi.api", "lark_oapi.api.im",
+                        "lark_oapi.api.im.v1", "lark_oapi.api.im.v1.model"):
+            self.module(package, __path__=[])
+        self.module(SDK_EVENT_MODULE, P2ImMessageReceiveV1=P2ImMessageReceiveV1)
         self.module("agent.oneshot_footprint", agent_is_oneshot=lambda owner: owner._oneshot_session)
         self.compaction = self.module(
             "session_rules.turns", is_compaction_summary_message=Mock(return_value=False),
@@ -139,7 +160,9 @@ class Origin112Tests(unittest.TestCase):
     def hook(self, owner, *, stock=False):
         source = (self.stock if stock else self.candidate) / "agent/turn_api_request.py"
         emit = load_function(source, "_fire_pre_api_request_hook", request_tools=lambda _, tools: tools)
-        emit(owner, {}, [], [], messages=[], original_user_message="Synthetic fixture text", approx_tokens=4,
+        emit(owner, {"messages": [{"role": "system", "content": "fixture system JEV must ignore"}]}, [], [],
+             messages=[{"role": "tool", "content": "fixture tool result"}], original_user_message=MODEL_INPUT,
+             approx_tokens=4,
              total_chars=22, retry_count=0, api_call_count=1, api_request_id="fixture-api",
              api_start_time=0, effective_task_id="fixture-task", turn_id=None)
 
@@ -192,12 +215,20 @@ class Origin112Tests(unittest.TestCase):
             self.assertNotIn("turn_origin", self.invoke_hook.call_args.kwargs)
             self.hook(owner)
             self.assertEqual(self.invoke_hook.call_args.kwargs["turn_origin"], "unknown")
+            # A human label without verified text never falls back to a composite prompt.
+            plugin._on_pre_api_request(platform="feishu", turn_origin="user", user_message=MODEL_INPUT)
+            proof = self.hint(event())
+            with self.origin.bind_gateway_hint(owner, proof), self.origin.turn_origin(owner):
+                with patch.object(self.origin, "verified_feishu_text", None):
+                    self.hook(owner)
             build.assert_not_called()
             submit.assert_not_called()
             self.assertEqual([call.args[-1] for call in bump.call_args_list], ["missing_origin", "origin_not_user"])
-            with self.origin.bind_gateway_hint(owner, self.hint(event())), self.origin.turn_origin(owner):
+            with self.origin.bind_gateway_hint(owner, proof), self.origin.turn_origin(owner):
                 self.hook(owner)
-            build.assert_called_once_with("Synthetic fixture text")
+            self.assertEqual(self.invoke_hook.call_args.kwargs["user_message"], MODEL_INPUT)
+            self.assertNotIn(AUTHORED, self.invoke_hook.call_args.kwargs.values())
+            build.assert_called_once_with(AUTHORED)
             submit.assert_called_once()
             self.assertEqual(submit.call_args.kwargs["turn_origin"], "user")
 
@@ -240,6 +271,14 @@ class Origin112Tests(unittest.TestCase):
             _accepts_keyword=lambda *_: False, _apply_claude_code_refusal_if_applicable=Mock(),
             turn_abandoned=lambda _: False, Platform=SimpleNamespace(LOCAL=object()), suppress=suppress,
         )
+        verified = []
+        copied_context = []
+
+        def observe(*args, **kwargs):
+            verified.append(self.origin.verified_feishu_text())
+            copied_context.append(copy_context())
+
+        self.invoke_hook.side_effect = observe
         for inbound_id, expected in (("om_fixture", "user"), ("om_other", "unknown")):
             with self.subTest(inbound_id=inbound_id):
                 ctx.inbound_message_id = inbound_id
@@ -248,12 +287,20 @@ class Origin112Tests(unittest.TestCase):
                 self.assertEqual(self.invoke_hook.call_args.kwargs["turn_origin"], expected)
                 self.assertEqual(self.origin.current(owner), "unknown")
         self.assertEqual(gate.register_gateway_notify.call_count, 2)
+        self.assertEqual(verified, [AUTHORED, None])
+        for context in copied_context:
+            self.assertIsNone(context.run(self.origin.verified_feishu_text))
 
     def test_unproven_bot_and_synthetic_feishu_are_rejected(self):
         for platform_event in (
             None, event(sender_type="bot"), event(sender_type="app"), event(sender_type=""),
             event(is_bot=True), event(event_type="im.message.reaction.created_v1"),
-            event(event_type="card.action.trigger"),
+            event(event_type="card.action.trigger"), event(raw_class=SimpleNamespace),
+            event(raw_type="file"), event(raw_type="post"),
+            event(body='{"text":""}'), event(body='{"text":"   "}'), event(body='{"text":"@_user_1"}'),
+            event(body='{"text":["not a string"]}'), event(body='{"text":"ok","attachment":"fixture"}'),
+            event(body='{"text":"first","text":"second"}'), event(body='[["text","fixture"]]'),
+            event(body='{corrupt content'),
         ):
             with self.subTest(event=platform_event):
                 self.assertEqual(self.hint(platform_event), "unknown")
@@ -264,6 +311,13 @@ class Origin112Tests(unittest.TestCase):
         platform_event.raw_message.event.sender.sender_id.open_id = "ou_different"
         self.assertEqual(self.hint(platform_event), "unknown")
         self.assertEqual(self.hint(event(), inbound_message_id="om_other"), "unknown")
+        for field, value in (("media_urls", ["fixture"]), ("media_types", ["text/plain"]),
+                             ("media_text_inlined", [True]), ("media_filenames", ["fixture.txt"]),
+                             ("user_id", ""), ("message_type", SimpleNamespace(value="command"))):
+            with self.subTest(field=field):
+                platform_event = event()
+                setattr(platform_event, field, value)
+                self.assertEqual(self.hint(platform_event), "unknown")
 
     def test_automatic_work_and_compaction_override_origin(self):
         for field in ("internal", "inherit_channel_pin", "voice_consult"):
@@ -286,34 +340,41 @@ class Origin112Tests(unittest.TestCase):
         ):
             with self.subTest(agent=overrides):
                 owner = agent(**overrides)
-                with self.origin.bind_gateway_hint(owner, "user"), self.origin.turn_origin(owner) as origin:
+                with self.origin.bind_gateway_hint(owner, self.hint(event())), self.origin.turn_origin(owner) as origin:
                     self.assertEqual(origin, expected)
         owner = agent()
         self.compaction.is_compression_continuation_marker.return_value = True
-        with self.origin.bind_gateway_hint(owner, "user"), self.origin.turn_origin(owner) as origin:
+        with self.origin.bind_gateway_hint(owner, self.hint(event())), self.origin.turn_origin(owner) as origin:
             self.assertEqual(origin, "compaction_continuation")
 
     def test_hints_are_one_shot_and_bound_to_the_exact_agent(self):
         owner, other = agent(), agent()
-        with self.origin.bind_gateway_hint(owner, "user"):
+        with self.origin.bind_gateway_hint(owner, self.hint(event())):
             with self.origin.turn_origin(other) as label:
                 self.assertEqual(label, "unknown")
             with self.origin.turn_origin(owner) as label:
                 self.assertEqual(label, "unknown")
-        with self.origin.bind_gateway_hint(owner, "user"):
+        with self.origin.bind_gateway_hint(owner, self.hint(event())):
             with self.assertRaisesRegex(RuntimeError, "simulated cancellation"):
                 with self.origin.turn_origin(owner):
                     self.assertEqual(self.origin.current(owner), "user")
                     self.assertEqual(self.origin.current(other), "unknown")
+                    self.assertIsNone(self.origin.verified_feishu_text())
+                    with self.origin.request_hook(other):
+                        self.assertIsNone(self.origin.verified_feishu_text())
+                    with self.origin.request_hook(owner):
+                        self.assertEqual(self.origin.verified_feishu_text(), AUTHORED)
                     raise RuntimeError("simulated cancellation")
             with self.origin.turn_origin(owner) as following:
                 self.assertEqual(following, "unknown")
         self.assertEqual(self.origin.current(owner), "unknown")
+        with self.origin.bind_gateway_hint(owner, "user"), self.origin.turn_origin(owner) as unproven:
+            self.assertEqual(unproven, "unknown")
 
     def test_plugin_fork_keeps_the_upstream_auxiliary_hook_boundary(self):
         owner = agent()
         self.aux.return_value = True
-        with self.origin.bind_gateway_hint(owner, "user"), self.origin.turn_origin(owner):
+        with self.origin.bind_gateway_hint(owner, self.hint(event())), self.origin.turn_origin(owner):
             self.hook(owner)
         self.aux.assert_called_once()
         self.invoke_hook.assert_not_called()
@@ -327,6 +388,8 @@ class Origin112Tests(unittest.TestCase):
                     restore_native_source=lambda _: platform_event.source)
         self.module("gateway.session_moa_turn", stamp_moa_turn=Mock())
         self.module("gateway.session_retry_admission", take=rewrite)
+        private = Mock(return_value=False)
+        self.module("gateway.session_private_reply", asked_privately=private)
         self.module("gateway.session_ingress_media", _lease_scope=ContextVar("test_lease", default=None))
 
         async def write(_owner, action, **callbacks):
@@ -351,6 +414,8 @@ class Origin112Tests(unittest.TestCase):
         rewrite.return_value = object()
         self.assertIsNone(asyncio.run(admit(owner, platform_event))["owner_raw"])
         rewrite.return_value = None
+        private.return_value = True
+        self.assertIsNone(asyncio.run(admit(owner, platform_event))["owner_raw"])
 
         class RawLaneAdapter:
             def claim_admission_turn(self):
@@ -366,19 +431,23 @@ class Origin112Tests(unittest.TestCase):
         restored.raw_message = None
 
         async def execute(owner, _ref, _live, row, **kwargs):
-            restored._admission_raw = owner.admission_raw.pop(row["admission_id"], None)
-            return self.hint(restored)
+            # The durable row may be claimed before its process-local receipt is published.
+            restored._admission_raw = owner.late_receipt
+            target = agent()
+            with self.origin.bind_gateway_hint(target, self.hint(restored)), self.origin.turn_origin(target):
+                with self.origin.request_hook(target):
+                    return self.origin.verified_feishu_text()
 
         self.module("gateway.session_settlement_recovery", run_claimed_admission=execute)
         claim = load_function(self.candidate / "gateway/session_authority.py", "_run_claimed",
                               owner="SessionAuthority")
-        owner = SimpleNamespace(_raw_lock=Lock())
+        owner = SimpleNamespace()
         for raw, batch, resume, result in (
-            (proof, (), None, "user"), (proof, ("fixture-sibling",), None, "unknown"),
-            (proof, (), {"restart": True}, "unknown"), (None, (), None, "unknown"),
+            (proof, (), None, AUTHORED), (proof, ("fixture-sibling",), None, None),
+            (proof, (), {"restart": True}, None), (None, (), None, None),
         ):
             with self.subTest(batch=batch, resume=resume, result=result):
-                owner.admission_raw = {"fixture-claim": raw}
+                owner.late_receipt = raw
                 row = {"admission_id": "fixture-claim", "batch_ids": batch}
                 self.assertEqual(asyncio.run(claim(owner, None, None, row, resume=resume)), result)
 

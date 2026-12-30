@@ -18,6 +18,8 @@ Groups
     D  counter contamination sidecar handling (never a subtractive correction)
     E  deployment isolation: sentinel parent paths untouched, poison telemetry not ingested
     F  the tool refuses to write inside a deployment
+    G  aggregate privacy
+    H  engine isolation with mixed records in one generation
 """
 import hashlib
 import json
@@ -46,7 +48,7 @@ def chk(name, cond, extra=''):
 
 def rec(turn_id, *, route, conf, p_ds, p_mimo, ok=True, would=None, error=None,
         platform='feishu', origin='user', generation: str | None = CANON,
-        timestamp='2026-10-05T10:00:00Z'):
+        timestamp='2026-10-05T10:00:00Z', **metadata):
     r = {'turn_id': turn_id, 'platform': platform, 'turn_origin': origin, 'route': route,
          'confidence': conf, 'success': ok, 'error': error, 'would_execute': would,
          'mode': 'shadow', 'actual_model': 'deepseek-flash', 'timestamp': timestamp,
@@ -57,6 +59,7 @@ def rec(turn_id, *, route, conf, p_ds, p_mimo, ok=True, would=None, error=None,
         r['p_mimo'] = p_mimo
     if generation:
         r['deployment_generation'] = generation
+    r.update(metadata)
     return r
 
 
@@ -112,6 +115,31 @@ def main():
             error='timeout', would='mimo_pro', timestamp='2026-10-06T09:05:00Z'),
         rec('fx-canon-4:t1', route='deepseek_flash', conf=0.99, p_ds=0.99, p_mimo=0.01,
             would='deepseek_flash', origin='background_review', timestamp='2026-10-06T09:10:00Z'),
+    ])
+    # Multiple engines in the same generation and even on the same recorded turn.
+    write_jsonl(logs / 'shadow-2026-10-06.jsonl', [
+        rec('fx-canon-1:t1', route='mimo_pro', conf=0.94, p_ds=0.06, p_mimo=0.94, would='mimo_pro',
+            decision_engine='deepseek_flash', score_kind='self_report', decision_model='deepseek-flash',
+            latency_ms=67),
+        rec('fx-canon-1:t2-flash', route='deepseek_flash', conf=0.82, p_ds=0.82, p_mimo=0.18,
+            would='deepseek_flash', timestamp='2026-10-05T10:05:00Z', latency_ms=83,
+            decision_engine='deepseek_flash', score_kind='self_report', decision_model='deepseek-flash'),
+        rec('fx-canon-1:t3-flash', route='ERROR:timeout', conf=None, p_ds=None, p_mimo=None,
+            ok=False, error='timeout', timestamp='2026-10-05T10:10:00Z',
+            decision_engine='deepseek_flash', score_kind='self_report', decision_model='deepseek-flash',
+            latency_ms=105),
+        rec('fx-canon-1:t4-flash', route='LOCAL_PRIVACY_FALLBACK', conf=0.99, p_ds=0.99, p_mimo=0.01,
+            would='mimo_pro', timestamp='2026-10-05T10:15:00Z', latency_ms=99999,
+            decision_engine='deepseek_flash', score_kind='self_report', decision_model='deepseek-flash'),
+        rec('fx-canon-2:t1-flash', route='mimo_pro', conf=0.98, p_ds=0.02, p_mimo=0.98,
+            would='mimo_pro', decision_engine='deepseek_flash', score_kind='provider',
+            decision_model='deepseek-flash', latency_ms=70),
+        rec('fx-canon-2:t1-rules', route='deepseek_flash', conf=0.96, p_ds=0.96, p_mimo=0.04,
+            would='deepseek_flash', decision_engine='rules', score_kind='heuristic', decision_model='rules-v1'),
+        rec('fx-canon-2:t1-local', route='mimo_pro', conf=0.77, p_ds=0.23, p_mimo=0.77,
+            would='mimo_pro', decision_engine='local', score_kind='self_report', decision_model='local'),
+        rec('fx-canon-2:t1-unknown', route='mimo_pro', conf=0.88, p_ds=0.12, p_mimo=0.88,
+            would='mimo_pro', decision_engine='private synthetic engine label'),
     ])
     # legacy file: no generation key, and would_execute under legacy semantics
     write_jsonl(logs / 'shadow-2026-09-20.jsonl', [
@@ -291,6 +319,64 @@ def main():
                           'fx-canon-1') if t in blob]
     chk('G1 no turn or session identifier in the aggregate', not leaked, f'leaked={leaked}')
     chk('G2 no raw telemetry record is echoed', 'p_deepseek' not in blob and 'dossier' not in blob, '')
+
+    # ---------------- H: mixed cohorts keep engine provenance and exclude no-decision rows ----------------
+    chk('H1 default remains JEV, even with other engines in the same generation',
+        out.get('DECISION_ENGINE') == 'jev' and c.get('DECISION_ENGINE') == 'jev'
+        and c.get('SCORE_KIND') == 'provider' and c.get('SUCCESSFUL_DECISIONS') == 6,
+        str(c.get('DECISION_ENGINE')))
+    flash_run = run_tool(tool_env, '--engine', 'deepseek_flash', *common, '--longitudinal',
+                         '--outcome-aggregate', str(tmp / 'synthetic-outcomes.json'))
+    flash_out = json.loads(flash_run.stdout) if flash_run.returncode == 0 else {}
+    flash = flash_out.get('COHORT', {})
+    chk('H2 Flash automatically selects its only generation',
+        flash.get('DECISION_ENGINE') == 'deepseek_flash' and flash.get('GENERATION') == CANON,
+        flash_run.stderr.strip()[:160])
+    chk('H3 Flash uses generic metric keys and reports self-reported confidence',
+        flash.get('SCORE_KIND') == 'self_report'
+        and not any('JEV_' in key for key in flash)
+        and flash.get('DECISION_MODEL_DISTRIBUTION') == {'deepseek-flash': 4})
+    chk('H4 privacy fallback is an observed turn without a decision attempt',
+        flash.get('HUMAN_TURNS') == 5 and flash.get('DECISION_ATTEMPTS') == 4
+        and flash.get('PRIVACY_FALLBACKS') == 1
+        and flash.get('SUCCESSFUL_DECISIONS') == 3 and flash.get('DECISION_TIMEOUTS') == 1
+        and flash.get('DECISION_ERRORS') == 0)
+    chk('H5 fallback does not affect the route distribution or elapsed times',
+        flash.get('DIRECT_ROUTE_DISTRIBUTION') == {'deepseek_flash': 1, 'mimo_pro': 2}
+        and flash.get('DECISION_LATENCY_MS', {}).get('n') == 4
+        and flash.get('DECISION_LATENCY_MS', {}).get('p90', float('inf')) < 110)
+    chk('H6 confidence, margin and replay omit incompatible scores',
+        flash.get('CONFIDENCE_VALUES') == [0.82, 0.94]
+        and flash.get('MARGIN_DISTRIBUTION', {}).get('n') == 2
+        and flash.get('POLICY_REPLAY_FIDELITY', {}).get('replayed') == 2)
+    chk('H7 consecutive pairs are from Flash attempts only',
+        flash.get('SESSIONS_OBSERVED') == 2 and flash.get('CONSECUTIVE_TURN_PAIRS') == 2)
+    chk('H8 engine-unattributed outcome aggregates cannot be paired with Flash',
+        flash_out.get('OUTCOME_CORRELATION', {}).get('status') == 'WITHHELD_ENGINE_COVERAGE')
+    all_run = run_tool(tool_env, '--engine', 'all', '--generation', CANON, *common)
+    all_out = json.loads(all_run.stdout) if all_run.returncode == 0 else {}
+    chk('H9 all engines report counts without pooled quality figures',
+        'COHORT' not in all_out and all_out.get('RECORDS_TOTAL') == 16
+        and all_out.get('ENGINE_DISTRIBUTION_BY_GENERATION', {}).get(CANON) ==
+        {'jev': 8, 'deepseek_flash': 5, 'rules': 1, 'local': 1, 'unknown': 1})
+    unknown_run = run_tool(tool_env, '--engine', 'unknown', '--generation', CANON, *common)
+    unknown = json.loads(unknown_run.stdout) if unknown_run.returncode == 0 else {}
+    chk('H10 malformed engine labels produce unknown counts only',
+        unknown.get('DECISION_ENGINE') == 'unknown' and unknown.get('RECORDS_TOTAL') == 1
+        and 'COHORT' not in unknown and 'private synthetic engine label' not in unknown_run.stdout)
+    for engine, score_kind in (('rules', 'heuristic'), ('local', 'self_report')):
+        selected = run_tool(tool_env, '--engine', engine, '--generation', CANON, *common)
+        selected_out = json.loads(selected.stdout) if selected.returncode == 0 else {}
+        selected_cohort = selected_out.get('COHORT', {})
+        chk(f'H11 {engine} has its own cohort and score kind',
+            selected_cohort.get('DECISION_ENGINE') == engine
+            and selected_cohort.get('SCORE_KIND') == score_kind
+            and selected_cohort.get('SUCCESSFUL_DECISIONS') == 1)
+    jev_outcome_run = run_tool(tool_env, '--generation', CANON, *common,
+                               '--outcome-aggregate', str(tmp / 'synthetic-outcomes.json'))
+    jev_outcome = json.loads(jev_outcome_run.stdout) if jev_outcome_run.returncode == 0 else {}
+    chk('H12 the mixed generation also blocks unscoped JEV outcome correlation',
+        jev_outcome.get('OUTCOME_CORRELATION', {}).get('status') == 'WITHHELD_ENGINE_COVERAGE')
 
     shutil.rmtree(tmp, ignore_errors=True)
 

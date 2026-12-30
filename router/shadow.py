@@ -22,7 +22,7 @@ import queue
 import threading
 from datetime import datetime, timezone
 
-from . import client, config
+from . import client, config, engines, state
 
 # Route availability is deliberately not a constant here: it is read from the
 # deployment's configuration (router.config.available_routes), whose public default is
@@ -32,6 +32,7 @@ _worker_started = False
 # A disabled organization needs operator intervention. Stop sending queued and
 # subsequent samples for the lifetime of this worker. The persisted mode is untouched.
 _access_blocked = threading.Event()
+_flash_blocked = threading.Event()
 _lock = threading.Lock()
 _stats = {'turns': 0, 'deepseek_flash': 0, 'mimo_pro': 0, 'errors': 0,
           'privacy_fallback': 0, 'latencies': []}
@@ -130,16 +131,21 @@ def _features(item: dict) -> dict:
     }
 
 
-def access_blocked() -> bool:
-    return _access_blocked.is_set()
+def access_blocked(engine=None) -> bool:
+    engine = engine or config.decision_engine()
+    return (engine is None or (engine == 'jev' and _access_blocked.is_set())
+            or (engine == engines.FLASH and _flash_blocked.is_set()))
 
 
 def _work(item: dict):
-    if access_blocked():
+    engine = item.get('engine') or config.decision_engine()
+    if access_blocked(engine):
         return
-    decision = client.route(item['dossier'], timeout=config.timeout_seconds())
-    if decision.get('error') == client.ORG_DISABLED:
+    decision = engines.decide(engine, item['dossier'], timeout=config.timeout_seconds())
+    if engine == 'jev' and decision.get('error') == client.ORG_DISABLED:
         _access_blocked.set()
+    if engine == engines.FLASH and decision.get('error') in ('http_401', 'http_403', 'http_402'):
+        _flash_blocked.set()
     would = simulate(decision)
     probs = decision.get('probabilities') or {}
     rec = {
@@ -150,7 +156,10 @@ def _work(item: dict):
         # reach this function; every other turn is rejected earlier and counted separately.
         'platform': item.get('platform'),
         'turn_origin': item.get('turn_origin'),
-        'jev_model': decision.get('model') or config.jev_model(),
+        'decision_engine': engine,
+        'decision_model': decision.get('model'),
+        'score_kind': engines.SCORE_KINDS[engine],
+        'jev_model': (decision.get('model') or config.jev_model()) if engine == 'jev' else None,
         'route': decision.get('choice') or ('ERROR:' + str(decision.get('error'))),
         'confidence': decision.get('confidence'),
         'p_deepseek': probs.get('deepseek_flash'),
@@ -190,14 +199,17 @@ def _runner():
     while True:
         item = _q.get()
         try:
-            _work(item)
+            # The switch may have changed while waiting for a slow provider.
+            # Never forward a previously queued sample to a different engine.
+            if state.resolve()['mode'] != 'off' and item['engine'] == config.decision_engine():
+                _work(item)
         except Exception:
             pass
         finally:
             _q.task_done()
 
 
-def submit(dossier: dict, *, turn_id=None, actual_model=None, redaction_count=None, mode='shadow',
+def submit(dossier: dict, *, engine=None, turn_id=None, actual_model=None, redaction_count=None, mode='shadow',
            platform=None, turn_origin=None):
     """Enqueue a shadow evaluation without blocking the request path.
 
@@ -206,7 +218,8 @@ def submit(dossier: dict, *, turn_id=None, actual_model=None, redaction_count=No
     without keeping any text.
     """
     global _worker_started
-    if access_blocked():
+    engine = engine or config.decision_engine()
+    if mode != 'shadow' or engine not in config.DECISION_ENGINES or access_blocked(engine):
         return False
     with _lock:
         if not _worker_started:
@@ -214,7 +227,7 @@ def submit(dossier: dict, *, turn_id=None, actual_model=None, redaction_count=No
             t.start()
             _worker_started = True
     try:
-        _q.put_nowait({'dossier': dossier, 'turn_id': turn_id, 'actual_model': actual_model,
+        _q.put_nowait({'engine': engine, 'dossier': dossier, 'turn_id': turn_id, 'actual_model': actual_model,
                        'redaction_count': redaction_count, 'mode': mode,
                        'platform': platform, 'turn_origin': turn_origin})
         return True
@@ -222,7 +235,8 @@ def submit(dossier: dict, *, turn_id=None, actual_model=None, redaction_count=No
         return False
 
 
-def log_privacy_fallback(*, turn_id=None, actual_model=None, reason='unsafe_redaction'):
+def log_privacy_fallback(*, turn_id=None, actual_model=None, reason='unsafe_redaction',
+                         platform=None, turn_origin=None, engine=None):
     """Record a turn that was deliberately *not* sent for routing.
 
     Used when redaction reports content it cannot sanitise safely: the turn stays
@@ -230,6 +244,8 @@ def log_privacy_fallback(*, turn_id=None, actual_model=None, reason='unsafe_reda
     """
     rec = {'timestamp': datetime.now(timezone.utc).isoformat(timespec='seconds'),
            'turn_id': turn_id, 'jev_model': None, 'route': 'LOCAL_PRIVACY_FALLBACK',
+           'platform': platform, 'turn_origin': turn_origin,
+           'decision_engine': engine or config.decision_engine(), 'decision_model': None, 'score_kind': None,
            'confidence': None, 'p_deepseek': None, 'p_mimo': None, 'latency_ms': 0,
            'input_tokens': None, 'output_tokens': None, 'success': True,
            'error': reason, 'actual_model': actual_model,

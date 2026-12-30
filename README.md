@@ -8,7 +8,7 @@
 
 Version-specific integration patches are available for **Hermes Agent v1.1.2** (`d8778557`) and legacy **v0.21.5**. Automatic model switching remains disabled.
 
-> **Data sharing** · The setup below starts a fresh install with collection off. The public platform allowlist is empty. Enabling shadow collection sends a redacted, truncated fragment of each eligible message to **TypeSafe JEV**.
+> **Data sharing** · The setup below starts a fresh install with collection off. The public platform allowlist is empty. With shadow collection on, the selected HTTP engine may receive a redacted fragment of up to 1,200 characters per eligible turn. The `rules` engine uses local features only.
 
 [Try offline](#try-offline) · [Enable shadow collection](#enable-shadow-collection) · [Production evidence](#production-evidence) · [Stop collection](#stop-collection)
 
@@ -16,7 +16,7 @@ Version-specific integration patches are available for **Hermes Agent v1.1.2** (
 | --- | --- |
 | A person sends an eligible message on an allowed platform | Checks the turn’s origin and, if the turn passes the privacy checks, queues one routing observation. On v1.1.2 only verified live Feishu messages qualify. |
 | A subagent, notification, background review, or continuation uses the same platform | Rejects the turn before constructing a dossier. Missing or unknown origins also fail this check. |
-| JEV times out, returns an error, or the queue is full | Drops the decision or sample. The gateway continues executing the turn. |
+| The selected engine times out, returns an error, or the queue is full | Drops the recommendation or sample. The gateway continues executing the turn with its configured model. |
 
 ## Try offline
 
@@ -65,7 +65,7 @@ Keep collection off until the source check passes. Run these commands from the r
 
    The [installer](tools/install_plugin.sh) copies the plugin, adds `JEV_ROUTER_ROOT` if missing, and uses the `hermes` CLI on `PATH` to merge `jev-shadow-router` into `plugins.enabled`. It backs up existing `.env` and `config.yaml` before changing them and stops if the relevant backup fails. The example passes `--state-mode off` explicitly because the installer otherwise initializes new state files in `shadow`. On reinstall, the installer preserves existing `mode.json` and `KILL` files byte-for-byte. Check the existing runtime mode before restarting.
 
-3. **Configure and start shadow collection.** Follow the [config template](examples/config.example.env) for the target gateway’s environment or `.env`. Set `TYPESAFE_API_KEY` and list only verified routes in `JEV_AVAILABLE_ROUTES`. For v1.1.2, set `JEV_ALLOWED_PLATFORMS=feishu` if Feishu messages are approved for collection. [Check JEV access](#check-jev-access) while collection is off. Once the check passes, restart the gateway to load the plugin and configuration, then preview and enable shadow collection.
+3. **Configure and start shadow collection.** Use the [config template](examples/config.example.env) in the gateway’s process environment or Hermes `.env`. For a Flash shadow run, set `JEV_DECISION_ENGINE=deepseek_flash` and supply `DEEPSEEK_API_KEY`. List only verified execution routes in `JEV_AVAILABLE_ROUTES`. On v1.1.2, set `JEV_ALLOWED_PLATFORMS=feishu` if Feishu messages are approved for collection. Restart the gateway with collection off to load the configuration, then preview and enable shadow collection.
 
    ```bash
    python3 tools/init_state.py --dry-run
@@ -74,11 +74,30 @@ Keep collection off until the source check passes. Run these commands from the r
 
    On v1.1.2, send a live Feishu message from a person and inspect the shadow telemetry under `$HERMES_HOME/logs/router` or your configured `JEV_LOG_DIR`. To summarize it, run `python3 tools/shadow_stats.py`.
 
+### Choose a decision engine
+
+Set one value for `JEV_DECISION_ENGINE`. All four engines recommend routes in shadow mode and leave the executing model unchanged.
+
+| Engine | Configuration and destination |
+| --- | --- |
+| `jev` | Default if unset. Uses TypeSafe JEV with `TYPESAFE_API_KEY` and the `JEV_MODEL` alias. |
+| `deepseek_flash` | Uses `DEEPSEEK_API_KEY` from the gateway’s process environment or Hermes `.env`. The fixed destination is `https://api.deepseek.com/chat/completions` and the model is `deepseek-flash`. Thinking is disabled for JSON classification. |
+| `rules` | Uses structured features locally and makes no HTTP request. |
+| `local` | Uses an existing OpenAI-compatible chat service. Set `JEV_LOCAL_BASE_URL=http://127.0.0.1:<port>/v1` and `JEV_LOCAL_MODEL` explicitly. The plugin connects directly over loopback, without a proxy or remote API key. Set up the inference service separately if you choose this engine. |
+
+To switch engines, run `python3 tools/init_state.py --mode off` first, update the configuration, then restart the gateway before re-enabling shadow collection. An engine error leaves the turn on the configured Hermes model and produces no recommendation from another engine.
+
+New shadow states pin the selected engine. A mismatch disables collection. On Feishu, Flash and the loopback chat engine require this branch's v1.1.2 patch. The plugin reads verified plain text from the current WebSocket event only. It skips attachments and replays and excludes quoted context.
+
+Use `python3 tools/shadow_stats.py --engine deepseek_flash` for Flash decisions, latency, errors and token counts. Specify `--engine` for `tools/routing_quality.py` too, since it defaults to historical JEV records. A model's own score and a heuristic score cannot establish task success.
+
 ### Check JEV access
+
+This tool checks the `jev` engine. Flash uses separate credentials and is outside this check.
 
 Run `python3 tools/check_jev_access.py` to query TypeSafe’s model list. To test routing access as well, run `python3 tools/check_jev_access.py --synthetic`. This adds one fixed synthetic request and may use credits. You can run either check with real-message collection off.
 
-If the check reports `http_403_organization_deactivated`, keep collection off. Retest routing access after TypeSafe restores the organization. Changing the model does not resolve this error. A shadow worker that receives this denial stops sending queued and future samples until the gateway restarts. It leaves the persisted collection setting unchanged.
+If the check reports `http_403_organization_deactivated`, keep collection off. Retest routing access after TypeSafe restores the organization. Changing the model does not resolve this error. A shadow worker that receives this denial stops sending queued and future JEV samples until the gateway restarts. It leaves the persisted collection setting unchanged.
 
 ### Runtime settings
 
@@ -88,9 +107,10 @@ The plugin reads `mode.json` in the state directory at runtime. A missing, unrea
 | --- | --- | --- |
 | `JEV_ALLOWED_PLATFORMS` | Empty | Allowlist of messaging platforms. An empty list admits zero turns. |
 | `JEV_AVAILABLE_ROUTES` | Empty | Routes verified for the deployment. Empty records `would_execute: null`. |
-| `JEV_MODEL` | `jev-latest` | JEV model alias. |
+| `JEV_DECISION_ENGINE` | `jev` | One of `jev`, `deepseek_flash`, `rules`, or `local`. |
+| `JEV_MODEL` | `jev-latest` | Model alias for the `jev` engine. |
 | `JEV_MIN_CONFIDENCE` / `JEV_MIN_MARGIN` | `0.65` / `0.15` | Thresholds for the simulated recommendation, which favors the capable route when confidence or the probability margin is too low. |
-| `JEV_TIMEOUT_SECONDS` | `3` | Timeout for the JEV request. |
+| `JEV_TIMEOUT_SECONDS` | `3` | Timeout for an HTTP decision request. |
 | `JEV_INTERNAL_MARKERS` | Empty | Optional veto for messages that match configured anomaly markers. It cannot grant eligibility. |
 | `JEV_STATE_DIR` / `JEV_LOG_DIR` | `$HERMES_HOME/jev_router/state` / `$HERMES_HOME/logs/router` | Runtime control files and telemetry, respectively. |
 
@@ -108,8 +128,8 @@ The sentinel takes precedence over the state file and breaker. The initializer r
 
 ## What is sent and recorded
 
-- **To TypeSafe JEV.** The sole admission hook, `pre_api_request`, checks the platform allowlist and requires `turn_origin == "user"`. On the first call of an eligible turn it builds a routing dossier from redacted, truncated message text, task and risk flags, and the configured routes. History, memory, tool output, and file contents are outside the dossier. Recognized private-key material triggers a local privacy fallback instead of transmission. Pattern-based redaction cannot guarantee confidentiality.
-- **In local telemetry.** The bounded worker queue keeps the JEV call off the execution path. Shadow records contain route probabilities, timing, errors, task features, `actual_model`, and `would_execute`. Rejection counters carry only `date`, `platform`, `turn_origin`, `reason`, and `count`. Four outcome hooks record structural execution facts for turns already admitted by the routing hook. They cannot admit more turns or switch providers.
+- **Decision input.** The `pre_api_request` hook still requires both an allow-listed platform and `turn_origin == "user"`. Each eligible human turn can trigger at most one extra HTTP request with the selected HTTP engine. A remote request may incur charges. The decision input includes at most 1,200 characters of redacted current-turn text and related task features. History, memory, tool output, and file contents stay outside it. Recognized private-key material triggers a local privacy record and blocks the request.
+- **Local telemetry.** Shadow records tag the recommendation with `decision_engine`, `decision_model`, and `score_kind`, alongside the executing model and simulated route. Flash and local scores are uncalibrated model self-scores (`self_report`). Rules scores are heuristic. Keep them separate from JEV accuracy metrics. Rejection counters remain content-free.
 - **In aggregates.** [Shadow stats](tools/shadow_stats.py) reports route distributions, confidence, margin, latency, failures, and dossier-size buckets. A record counts as production traffic only when its session exists in the Hermes session database with a genuine messaging platform as the source. Manual tests, CLI one-shots, and fault injections are reported separately.
 
 [Architecture](docs/architecture.md) · [Privacy model](docs/privacy-model.md) · [Outcome signals](docs/privacy-safe-outcome-signals.md) · [Security policy](SECURITY.md)
@@ -131,7 +151,7 @@ The latest tagged release is [v0.2.0](https://github.com/INEEDBUG/hermes-adaptiv
 
 ## Development and validation
 
-The [CI workflow](.github/workflows/ci.yml) runs offline suites, source-contract and deployment rehearsals, a state initializer dry run, and a secret scan of the tree and Git history. The secret scan exits `1` on findings and `3` if the scan is incomplete. Published counts include 39 offline router checks, 37 human-turn boundary checks, 26 kill-switch checks, 24 scanner-control checks, and 36 installer checks. The opt-in router suite reaches 46 checks with `RUN_LIVE_TESTS=1` and a configured credential. Credentials alone cannot trigger the live group.
+The [CI workflow](.github/workflows/ci.yml) runs offline suites, source-contract and deployment rehearsals, a state initializer dry run, and a secret scan of the tree and Git history. The secret scan exits `1` on findings and `3` if the scan is incomplete. Earlier published counts include 39 offline router checks, 37 human-turn boundary checks, 26 kill-switch checks, 24 scanner-control checks, and 36 installer checks. The historical live JEV checks require both `RUN_LIVE_TESTS=1` and TypeSafe credentials. CI runs the decision checks offline.
 
 Start with [the plugin hooks](plugin/__init__.py), [router configuration](router/config.py), and [synthetic examples](examples/config.example.env). The [deployment review](docs/deployment-review-2026-10-06.md) details the hook contract, rehearsals, and acceptance evidence.
 

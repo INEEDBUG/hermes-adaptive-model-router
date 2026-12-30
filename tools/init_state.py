@@ -38,7 +38,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from router import state  # noqa: E402
+from router import config, state  # noqa: E402
 
 
 def main() -> int:
@@ -70,12 +70,21 @@ def main() -> int:
         print('then re-run this tool. Nothing was changed.')
         return 2
 
+    options = {}
+    if args.mode == 'shadow':
+        engine = config.decision_engine()
+        if engine is None:
+            print('Invalid JEV_DECISION_ENGINE. Nothing was changed.')
+            return 2
+        print(f'decision engine : {engine}')
+        options['decision_engine'] = engine
+
     if args.dry_run:
         print()
         print(f'DRY RUN: would write mode={args.mode!r}. Nothing was changed.')
         return 0
 
-    path = state.write_state(args.mode, by='tools/init_state.py')
+    path = state.write_state(args.mode, by='tools/init_state.py', **options)
     res = state.resolve()
     print()
     print(f'wrote           : {path}')
@@ -84,8 +93,8 @@ def main() -> int:
         print('WARNING: the resolved mode differs from the requested mode — inspect the state file.')
         return 1
     print()
-    print('Next: the plugin will collect decisions on the next turn. Verify with:')
-    print('  python3 tools/shadow_stats.py')
+    if args.mode == 'shadow':
+        print('Inspect eligible turns with python3 tools/shadow_stats.py --engine', engine)
     return 0
 
 

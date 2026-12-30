@@ -106,6 +106,14 @@ def resolve(now: float | None = None) -> dict:
     if data.get('tripped') is True:
         return {'mode': 'off', 'source': 'breaker', 'reason': 'tripped flag set'}
 
+    # New shadow states pin the destination. A missing selector after a restart
+    # must not silently reactivate JEV for a deployment that chose Flash.
+    if 'decision_engine' in data:
+        from . import config
+        selected = config.decision_engine()
+        if not selected or data['decision_engine'] != selected:
+            return {'mode': 'off', 'source': 'engine', 'reason': 'decision engine mismatch'}
+
     # 4) mode value must be one of the known modes
     mode = str(data.get('mode') or '').strip().lower()
     if mode not in VALID_MODES:

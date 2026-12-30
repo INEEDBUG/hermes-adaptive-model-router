@@ -294,6 +294,7 @@ else:
     if mine:
         rec = mine[0]
         allowed = {'timestamp', 'turn_id', 'jev_model', 'route', 'confidence', 'p_deepseek',
+                   'decision_engine', 'decision_model', 'score_kind',
                    'p_mimo', 'latency_ms', 'input_tokens', 'output_tokens', 'success', 'error',
                    'actual_model', 'would_execute', 'mode', 'deployment_generation',
                    'task_length', 'tool_use', 'shell', 'coding', 'debugging', 'research',
