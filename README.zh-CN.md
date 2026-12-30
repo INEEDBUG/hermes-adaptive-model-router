@@ -33,6 +33,18 @@ python3 tests/test_state.py
 
 想了解实际记录的字段，可以查看[合成的影子记录](examples/shadow-record.example.json)和[合成的拒绝计数](examples/skipped-turn-counters.example.json)。
 
+## 离线比较双模型复核
+
+```sh
+python3 tools/replay_cloud_pair.py examples/cloud-pair.jsonl.example
+```
+
+可以分别比较 Flash 单判、复核模型单判和两者串行复核。组合方案只在 Flash 建议用快模型时请求复核。双方的快模型分数都达到 0.65 才通过，任一环节失败就保留强模型。工具只读文件或标准输入，输出汇总计数，不调用模型，也不改动 Hermes。
+
+每行 JSON 需要唯一正整数 `id`、预期路线 `expected`（`fast` 或 `strong`）、`flash` 和 `reviewer` 两个判断。每个判断含 0 到 1 的快模型分数 `score` 和耗时 `ms`，失败填 `null`。请只使用模拟任务的分数。工具会拒绝额外字段。
+
+`raw` 不限时，`deadline` 在两段合计超过 3000 毫秒时保留强模型。示例中组合不限时答对 4/4，限时答对 3/4。第 1 行刚好 3000 毫秒，仍然通过，第 3 行超出 1 毫秒。看 `under` 可知多少强模型任务被误降级，看 `over` 可知多少快模型任务被误升级。
+
 ## 启用影子采集
 
 在源码检查通过前保持采集关闭。从路由器仓库根目录运行下列命令。已有部署请参考[受控部署手册](docs/controlled-production-convergence.md)。

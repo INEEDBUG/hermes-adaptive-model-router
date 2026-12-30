@@ -33,6 +33,18 @@ python3 tests/test_state.py
 
 To see what is recorded, open the [synthetic shadow record](examples/shadow-record.example.json) and [synthetic rejection counters](examples/skipped-turn-counters.example.json).
 
+## Replay a second opinion offline
+
+```sh
+python3 tools/replay_cloud_pair.py examples/cloud-pair.jsonl.example
+```
+
+Compare Flash alone, a reviewer alone and a sequential pair. The pair consults the reviewer only when Flash suggests fast. Both scores must reach 0.65. A failed stage keeps the strong route. The tool reads a file or standard input and prints counts without calling a model or changing Hermes.
+
+Each JSON line needs a unique positive integer `id`, an `expected` route (`fast` or `strong`), and `flash` and `reviewer` decisions. Each decision contains a fast `score` from 0 to 1 and elapsed `ms`, or is `null` on failure. Use synthetic scores only. Extra fields are rejected.
+
+`raw` ignores time. `deadline` keeps the strong route above 3000 ms, counting both stages together. In the example the pair gets 4/4 raw and 3/4 under the deadline. Row 1 passes at exactly 3000 ms and row 3 misses by 1 ms. Check `under` for strong cases sent to fast and `over` for fast cases kept on strong.
+
 ## Enable shadow collection
 
 Keep collection off until the source check passes. Run these commands from the router repository root. For an existing deployment, see the [controlled convergence runbook](docs/controlled-production-convergence.md).

@@ -1,0 +1,4 @@
+{"id":1,"expected":"fast","flash":{"score":0.92,"ms":400},"reviewer":{"score":0.65,"ms":2600}}
+{"id":2,"expected":"strong","flash":{"score":0.81,"ms":450},"reviewer":{"score":0.10,"ms":1300}}
+{"id":3,"expected":"fast","flash":{"score":0.93,"ms":500},"reviewer":{"score":0.89,"ms":2501}}
+{"id":4,"expected":"strong","flash":{"score":0.05,"ms":410},"reviewer":null}
