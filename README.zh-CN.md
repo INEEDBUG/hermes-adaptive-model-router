@@ -35,6 +35,8 @@ python3 tests/test_state.py
 
 ## 离线比较双模型复核
 
+[200 道模拟题对比](docs/cloud-pair-replay.md)中，Flash 单判命中 183 题，加 Luna 复核命中 185 题。加 Astra 复核时，不限时命中 193 题，两段共用 3 秒则命中 178 题。
+
 ```sh
 python3 tools/replay_cloud_pair.py examples/cloud-pair.jsonl.example
 ```

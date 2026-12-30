@@ -35,6 +35,8 @@ To see what is recorded, open the [synthetic shadow record](examples/shadow-reco
 
 ## Replay a second opinion offline
 
+In a [200-case synthetic benchmark](docs/cloud-pair-replay.md), Flash alone scored 183/200. Luna review reached 185/200. Astra review reached 193/200 without a time limit and 178/200 under a shared three-second deadline.
+
 ```sh
 python3 tools/replay_cloud_pair.py examples/cloud-pair.jsonl.example
 ```
