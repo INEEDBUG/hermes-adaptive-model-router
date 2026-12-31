@@ -30,6 +30,21 @@ the original `max_tokens` into the new runtime. Check target limits and the prov
 actually used after fallback. The runner's local-viewer cleanup is conditional.
 Verify the following turn, cached agent and persisted session independently.
 
+Skipping the gateway's model sync alone cannot establish restoration. The
+[usage writer](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/persistence/sqlite/conversation/_store/usage.py#L168-L185)
+can replace the stored route on the first accounted non-task call. In an
+in-memory SQLite check of the pinned transaction, a session with zero prior
+API calls adopted the first billed model and provider. With one prior call it
+retained the original pair. Both incremental and absolute updates showed this
+behavior. These are billing fields. A real resume test must establish which
+route actually executes. Never rewrite billing history to force a preferred route.
+
+Before a live trial, compare a new session and an established one. Exercise
+primary rejection, fallback, cancellation and resumed turns. Check the actual
+provider at the transport boundary and verify that restoring the primary works.
+Matching the requested model or reusing an agent with the same construction
+signature is insufficient evidence.
+
 ### Repeat the offline checks
 
 Use Python 3.11 or newer and a clean checkout of Hermes Agent at
@@ -50,6 +65,26 @@ provider for one admission. The next admission resolves the baseline again.
 This stops before actual agent creation, caching or a provider call. It does not
 connect the Feishu receipt to an override. The remaining sections preserve the
 original design.
+
+### Interpreting an empty G1 sample
+
+Keep the deployment generation, engine and observation window fixed. Check that
+the deployment can read the log directory and that the Feishu source is connected.
+Count decisions and terminal outcomes separately. Compare with aggregate inbound
+message counts for the same window without exporting message bodies or identifiers.
+Classify each case conservatively.
+
+- No inbound messages and no matching records leave collection untested.
+- Inbound messages without decisions require checking origin eligibility, privacy
+  exclusions, queue saturation and delivery. Inbound counts alone do not prove
+  that a turn qualified.
+- Decisions without matching outcomes leave attribution unknown. Deduplicate and
+  match exact turn correlations locally. Keep missing cache fields distinct from
+  a measured zero. Analyze separate generations and engines independently.
+
+Use the [quality analysis](routing-quality-evaluation.md) and
+[outcome checks](privacy-safe-outcome-signals.md) on the matching cohort. No
+synthetic case, fixture approval or single successful request can satisfy G1.
 
 ## Original v0.21.5 design and eligibility precondition
 

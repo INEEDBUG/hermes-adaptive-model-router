@@ -35,6 +35,8 @@ python3 tests/test_async_review.py
 
 Supply one score-only file per reviewer in the [documented format](../README.md#replay-a-second-opinion-offline). A missing result uses JSON `null`. The bundled example has four invented rows. The [async fixture](../tools/async_review.py) bounds in-flight work and reports stale turns, cancellation and saturation. It has no gateway connection.
 
+The fixture treats one commit as one message. A consumer must call `session.consume(receipt)` before recording an audit. Only the original session can consume its current in-memory receipt, once. Starting a newer turn, closing the session or stopping the pool invalidates pending delivery. An isolated KILL test drives the stop explicitly. Production would still need a trusted admission binding and a stop listener. An audit receipt never authorizes execution.
+
 ## 中文结论
 
 Astra 在提交后复核能发现 10 次误降，本轮没有一次能改回已经提交的决定。Luna 串行复核在 3 秒内拦住 2 次。按两路同时开始的时序推算，Astra 并行复核可以拦住 10 次，但需要从 117 次调用增至 200 次，还会有 3 道简单题超时。这里复用了同一批接口记录。并行方案的实际网络延迟和飞书的回合隔离仍需独立验证。

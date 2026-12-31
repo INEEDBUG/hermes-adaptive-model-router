@@ -3,10 +3,13 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from async_review import AuditPool, AuditSession, Receipt
+from rehearse_turn_scope import FixtureMode
 from replay_cloud_pair import replay, timing
 
 
@@ -103,6 +106,35 @@ class AsyncCheck(unittest.IsolatedAsyncioTestCase):
         ok = new.commit(1, True, lambda: asyncio.sleep(0, result=True))
         self.assertEqual((await ok).status, 'agree')
 
+    async def test_delayed_delivery_cannot_cross_sessions_or_be_reused(self):
+        async def veto():
+            return False
+        one = await self.a.commit(1, True, veto)
+        two = await self.b.commit(1, True, veto)
+        self.assertEqual(one, two)
+        self.assertFalse(self.a.consume(two))
+        self.assertFalse(self.a.consume(Receipt(1, 'flag')))
+        self.assertTrue(self.a.consume(one))
+        self.assertFalse(self.a.consume(one))
+        self.b.commit(2, False, None)
+        self.assertFalse(self.b.consume(two))
+        self.assertFalse(self.b.consume(None))
+
+    async def test_kill_retires_completed_and_inflight_audits(self):
+        with TemporaryDirectory() as root:
+            state = FixtureMode(Path(root))
+            state.state.write_state('shadow')
+            self.assertEqual(state.resolve()['mode'], 'shadow')
+            reply = await self.a.commit(1, True, lambda: asyncio.sleep(0, result=False))
+            pending = self.b.commit(1, True, asyncio.Event().wait)
+            await asyncio.sleep(0)
+            state.kill()
+            if state.resolve()['mode'] == 'off':
+                await self.pool.stop()
+            self.assertTrue(pending.cancelled())
+            self.assertFalse(self.a.consume(reply))
+            self.assertEqual(self.a.commit(2, True, None).status, 'stopped')
+
     async def test_failed_timeout_and_shutdown(self):
         async def failure():
             raise RuntimeError('fixture-private-marker')
@@ -119,6 +151,40 @@ class AsyncCheck(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending.cancelled())
         self.assertFalse(self.pool.pending)
         self.assertEqual(self.a.commit(5, True, wait).status, 'stopped')
+
+    async def test_swallowed_cancellation_cannot_produce_a_valid_receipt(self):
+        started = asyncio.Event()
+
+        async def suppress_cancel():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return False
+
+        self.pool.timeout = .02
+        late = await self.a.commit(1, True, suppress_cancel)
+        self.assertEqual(late.status, 'timeout')
+        self.assertFalse(self.a.consume(late))
+
+        started.clear()
+        self.pool.timeout = 2
+        job = self.a.commit(2, True, suppress_cancel)
+        await asyncio.wait_for(started.wait(), 1)
+        job.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await job
+
+    async def test_busy_loop_cannot_outrun_the_timeout_callback(self):
+        async def blocked():
+            # The loop cannot deliver a timer until this coroutine yields.
+            time.sleep(.04)
+            return True
+
+        self.pool.timeout = .02
+        receipt = await self.a.commit(1, True, blocked)
+        self.assertEqual(receipt.status, 'timeout')
+        self.assertFalse(self.a.consume(receipt))
 
 
 if __name__ == '__main__':

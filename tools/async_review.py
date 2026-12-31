@@ -43,6 +43,7 @@ class AuditSession:
         self.pool = pool
         self.latest = 0
         self.closed = False
+        self._current_receipt = None
 
     def commit(self, turn, chose_fast, review):
         """Call exactly at commitment. The async callable receives no route handle."""
@@ -53,22 +54,32 @@ class AuditSession:
         if turn <= self.latest:
             return Receipt(turn, 'duplicate_or_old')
         self.latest = turn
+        self._current_receipt = None
         if not chose_fast:
             return Receipt(turn, 'skipped')
         if len(self.pool.pending) >= self.pool.capacity:
             return Receipt(turn, 'full')
-        task = asyncio.create_task(self._audit(turn, review))
+        deadline = asyncio.get_running_loop().time() + self.pool.timeout
+        task = asyncio.create_task(self._audit(turn, review, deadline))
         self.pool.pending.add(task)
         task.add_done_callback(self.pool.pending.discard)
         return task
 
-    async def _audit(self, turn, review):
+    async def _audit(self, turn, review, deadline):
         if self.closed or self.pool.stopped or self.latest != turn:
             return Receipt(turn, 'stale')
+        loop = asyncio.get_running_loop()
+        if loop.time() >= deadline:
+            return Receipt(turn, 'timeout')
         try:
-            async with asyncio.timeout(self.pool.timeout):
+            async with asyncio.timeout_at(deadline) as timer:
                 agree = await review()
-            if type(agree) is not bool:
+            # A review may return a value after catching CancelledError.
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if timer.expired() or loop.time() >= deadline:
+                status = 'timeout'
+            elif type(agree) is not bool:
                 status = 'invalid'
             else:
                 status = 'agree' if agree else 'flag'
@@ -79,7 +90,23 @@ class AuditSession:
             status = 'failed'
         if self.closed or self.pool.stopped or self.latest != turn:
             status = 'stale'
-        return Receipt(turn, status)
+        receipt = Receipt(turn, status)
+        if status in ('agree', 'flag'):
+            self._current_receipt = receipt
+        return receipt
+
+    def consume(self, receipt):
+        """Accept the exact audit once, even if delivery raced a later admission.
+
+        Each commit represents one message. Object identity binds the reply
+        to this session and message without embedding an ID or saving text.
+        """
+        if (self.closed or self.pool.stopped or receipt is None
+                or self._current_receipt is not receipt):
+            return False
+        self._current_receipt = None
+        return True
 
     def close(self):
         self.closed = True
+        self._current_receipt = None
