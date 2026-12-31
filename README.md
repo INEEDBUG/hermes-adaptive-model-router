@@ -35,6 +35,8 @@ To see what is recorded, open the [synthetic shadow record](examples/shadow-reco
 
 ## Replay a second opinion offline
 
+See the [timing comparison](docs/async-review.md) for background audits, serial reviews and parallel requests. Use `--timing` with the command below to separate corrections from alerts that arrived after commitment.
+
 In a [200-case synthetic benchmark](docs/cloud-pair-replay.md), Flash alone scored 183/200. Luna review reached 185/200. Astra review reached 193/200 without a time limit and 178/200 under a shared three-second deadline.
 
 ```sh

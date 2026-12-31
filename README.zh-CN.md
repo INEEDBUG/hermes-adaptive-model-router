@@ -35,6 +35,8 @@ python3 tests/test_state.py
 
 ## 离线比较双模型复核
 
+[复核时机对比](docs/async-review.md)包含后台审查、串行复核和并行预取。在下方命令中加上 `--timing` 可以区分提交前拦截与事后发现的错误。
+
 [200 道模拟题对比](docs/cloud-pair-replay.md)中，Flash 单判命中 183 题，加 Luna 复核命中 185 题。加 Astra 复核时，不限时命中 193 题，两段共用 3 秒则命中 178 题。
 
 ```sh

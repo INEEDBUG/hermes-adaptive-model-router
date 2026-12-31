@@ -131,9 +131,8 @@ def _record(counts, expected_fast, flash, reviewer, *, deadline):
     counts['pair'].add(expected_fast, pair_fast, review=reviewed, late=pair_late, failed=pair_failed)
 
 
-def replay(lines):
-    """Aggregate an iterable of UTF-8 JSONL byte strings."""
-    counts = {policy: {engine: Counts() for engine in _ENGINES} for policy in _POLICIES}
+def rows(lines):
+    """Validate records before handing scores to an offline experiment."""
     seen = set()
     for line_no, line in enumerate(lines, 1):
         try:
@@ -143,15 +142,71 @@ def replay(lines):
         except InvalidInput as exc:
             raise InvalidInput(f'line {line_no}: {exc}') from None
         seen.add(row_id)
-        _record(counts['raw'], expected_fast, flash, reviewer, deadline=False)
-        _record(counts['deadline'], expected_fast, flash, reviewer, deadline=True)
+        yield row_id, expected_fast, flash, reviewer
     if not seen:
         raise InvalidInput('empty input')
+
+
+def replay(lines):
+    """Aggregate an iterable of UTF-8 JSONL byte strings."""
+    counts = {policy: {engine: Counts() for engine in _ENGINES} for policy in _POLICIES}
+    for n, (_, expected_fast, flash, reviewer) in enumerate(rows(lines), 1):
+        _record(counts['raw'], expected_fast, flash, reviewer, deadline=False)
+        _record(counts['deadline'], expected_fast, flash, reviewer, deadline=True)
     return {
-        'n': len(seen),
+        'n': n,
         **{engine: {policy: asdict(counts[policy][engine]) for policy in _POLICIES}
            for engine in _ENGINES},
     }
+
+
+@dataclass
+class Timing(Counts):
+    blocked_by_review: int = 0
+    blocked_by_fallback: int = 0
+    detected_after_commit: int = 0
+    false_alerts: int = 0
+    audits_past_deadline: int = 0
+    audit_failures: int = 0
+
+
+def timing(lines):
+    """Compare identical decisions at different points in a turn.
+
+    A background review observes a committed Flash choice. A parallel
+    review starts on every row, but is awaited only on a Flash-fast choice.
+    Nulls are failures with unknown latency, never evidence of a correction.
+    """
+    totals = {k: Timing() for k in ('background', 'serial', 'parallel')}
+    for n, (_, expected, flash, reviewer) in enumerate(rows(lines), 1):
+        flash_late = flash is not None and flash.ms > _DEADLINE_MS
+        eligible = flash is not None and flash.fast and not flash_late
+        audit = totals['background']
+        audit.add(expected, eligible, review=eligible, late=flash_late, failed=flash is None)
+        if not eligible:
+            for name in ('serial', 'parallel'):
+                totals[name].add(expected, False, review=name == 'parallel',
+                                 late=flash_late, failed=flash is None)
+            continue
+
+        failed = reviewer is None
+        serial_late = not failed and not _within_combined_deadline(flash.ms, reviewer.ms)
+        parallel_late = not failed and reviewer.ms > _DEADLINE_MS
+        audit.audits_past_deadline += serial_late
+        audit.audit_failures += failed
+        if not failed and not reviewer.fast:
+            audit.detected_after_commit += not expected
+            audit.false_alerts += expected
+        for name, late in (('serial', serial_late), ('parallel', parallel_late)):
+            outcome = totals[name]
+            fast = not failed and not late and reviewer.fast
+            outcome.add(expected, fast, review=True, late=late, failed=failed)
+            if not expected and not fast:
+                if late or failed:
+                    outcome.blocked_by_fallback += 1
+                else:
+                    outcome.blocked_by_review += 1
+    return {'n': n, **{k: asdict(v) for k, v in totals.items()}}
 
 
 def main(argv=None):
@@ -164,13 +219,15 @@ def main(argv=None):
     )
     parser.add_argument('input', nargs='?', default='-', metavar='JSONL',
                         help='input file, or - for stdin (the default)')
+    parser.add_argument('--timing', action='store_true',
+                        help='compare post-commit audit, serial gate and parallel gate')
     args, extra = parser.parse_known_args(argv)
     if extra:
         print('error: expected one JSONL input file or stdin', file=sys.stderr)
         return 2
     try:
         with (nullcontext(sys.stdin.buffer) if args.input == '-' else Path(args.input).open('rb')) as source:
-            summary = replay(source)
+            summary = timing(source) if args.timing else replay(source)
     except InvalidInput as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2

@@ -69,7 +69,9 @@ jobs:
         run: python3 tests/test_routing_quality.py
 
       - name: synthetic two-stage replay (offline)
-        run: python3 tests/test_replay_cloud_pair.py
+        run: |
+          python3 tests/test_replay_cloud_pair.py
+          python3 tests/test_async_review.py
 
       - name: privacy-safe outcome signals (joinability audit, offline)
         run: python3 tests/test_outcome_signals.py
