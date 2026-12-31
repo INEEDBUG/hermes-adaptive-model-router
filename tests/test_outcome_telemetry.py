@@ -515,10 +515,11 @@ def main():
     # The code requests 0o600 for the file and 0o700 for the directory; the assertion is the
     # property that matters, because a filesystem may report different owner bits (this
     # container reports 0o700 for a freshly created 0o600 file).
-    chk('M3 the record file is not group- or world-accessible',
-        (path.stat().st_mode & 0o077) == 0, oct(path.stat().st_mode & 0o777))
-    chk('M4 the outcome directory is not group- or world-accessible',
-        (path.parent.stat().st_mode & 0o077) == 0, oct(path.parent.stat().st_mode & 0o777))
+    if os.name == 'posix':
+        chk('M3 the record file is not group- or world-accessible',
+            (path.stat().st_mode & 0o077) == 0, oct(path.stat().st_mode & 0o777))
+        chk('M4 the outcome directory is not group- or world-accessible',
+            (path.parent.stat().st_mode & 0o077) == 0, oct(path.parent.stat().st_mode & 0o777))
     chk('M5 the writer requests restrictive modes',
         '0o600' in (ROOT / 'router' / 'outcome.py').read_text().replace('0o600', '0o600')
         and 'mode=0o700' in (ROOT / 'router' / 'outcome.py').read_text())
@@ -676,12 +677,13 @@ def main():
     proc2 = subprocess.run([sys.executable, str(TOOL), '--generation', GEN, '--log-dir', str(shadow_dir),
                             '--state-db', str(state_db), '--prospective-telemetry', str(empty)],
                            capture_output=True, text=True, env=env)
-    # Careful: the *key* must be absent. A substring test would match the unrelated
-    # PROSPECTIVE_OUTCOME_TELEMETRY_REQUIRED flag.
     proc2_json = json.loads(proc2.stdout) if proc2.returncode == 0 else {}
-    chk('O13 without telemetry the prospective block is absent',
-        proc2.returncode == 0 and 'PROSPECTIVE_OUTCOME_TELEMETRY' not in proc2_json
-        and proc2_json.get('PROSPECTIVE_OUTCOME_TELEMETRY_REQUIRED') == 'YES',
+    empty_gen = proc2_json.get('PROSPECTIVE_OUTCOME_TELEMETRY', {}).get('PER_GENERATION', {}).get(GEN, {})
+    empty_engine = empty_gen.get('PER_ENGINE', {}).get('jev', {})
+    chk('O13 without terminal files all admitted turns stay visibly missing',
+        proc2.returncode == 0 and empty_gen.get('TERMINAL_OUTCOMES') == 0
+        and empty_gen.get('ADMITTED_SHADOW_TURNS') == 3 and empty_gen.get('MISSING_TERMINAL_OUTCOMES') == 3
+        and empty_engine.get('MISSING_TERMINAL_OUTCOMES') == 3,
         f'rc={proc2.returncode} stderr={proc2.stderr[-200:]}')
 
     # ---------------- P: sentinel isolation ----------------
@@ -993,6 +995,147 @@ def main():
             json.dumps(g4['metrics_by_attribution_quality']))
         chk('W9 a saturated turn is counted as saturated where it is reported',
             g4['UNMATCHED_TERMINAL_OUTCOME_SIGNALS']['request_identity_saturated_turns'] == 1)
+
+    # ---------------- X: conservative association across all generation inputs ----------------
+    x_db = tmp / 'x-state.db'
+    x_shadow = tmp / 'x-shadow'
+    x_outcomes = tmp / 'x-outcomes'
+    x_shadow.mkdir()
+    x_outcomes.mkdir()
+    next_gen = 'fixture-next-gen'
+    terminal_only_gen = 'fixture-terminal-only'
+
+    def observation(label, **extra):
+        row = {'turn_id': f'fx-X-{label}:1', 'platform': 'feishu', 'turn_origin': 'user',
+               'mode': 'shadow', 'deployment_generation': GEN, 'route': 'mimo_pro',
+               'decision_engine': 'deepseek_flash', 'success': True}
+        row.update(extra)
+        return row
+
+    def terminal(label, **extra):
+        return ledger(hashlib.sha256(f'fx-X-{label}:1'.encode()).hexdigest(), **extra)
+
+    invalid_terminals = {
+        'platform': {'platform': 'telegram'},
+        'origin': {'origin': 'internal'},
+        'scope': {'outcome_scope': 'other_scope'},
+        'duration': {'duration_semantics': 'other_duration'},
+        'quality': {'attribution_quality': 'PARTIAL_PROSPECTIVE'},
+        'flag': {'request_identity_saturated': True},
+    }
+    shadow_rows = [
+        observation('flash-good'),
+        observation('flash-partial'),
+        {k: v for k, v in observation('jev-good').items() if k != 'decision_engine'},
+        observation('rules-missing', decision_engine='rules'),
+        observation('shadow-duplicate'),
+        observation('shadow-mixed'),
+        observation('shadow-ineligible'),
+        observation('terminal-duplicate'),
+        observation('terminal-conflict'),
+        observation('terminal-rejected'),
+        *(observation(label) for label in invalid_terminals),
+        observation('unknown', decision_engine=PROMPT_SENTINEL),
+        observation('wrong-db-source'),
+        observation('privacy', route='LOCAL_PRIVACY_FALLBACK'),
+        observation('wrong-mode', mode='off'),
+        observation('flash-good', deployment_generation=next_gen, decision_engine='local'),
+        observation('invalid-generation', deployment_generation=f'{SESSION_SENTINEL} ?'),
+    ]
+    duplicate_shadows = [
+        observation('shadow-duplicate'),
+        observation('shadow-mixed', decision_engine='jev'),
+        observation('shadow-ineligible', turn_origin='internal'),
+    ]
+    build_state_db(x_db, sorted({r['turn_id'].partition(':')[0] for r in shadow_rows}))
+    with sqlite3.connect(x_db) as conn:
+        conn.execute("update sessions set source = 'telegram' where id = 'fx-X-wrong-db-source'")
+        conn.execute("update sessions set source = 'lark' where id = 'fx-X-flash-partial'")
+
+    partial = {'attribution_quality': 'PARTIAL_PROSPECTIVE',
+               'attribution_quality_reasons': ['request_identity_saturated'],
+               'request_identity_saturated': True}
+    terminal_rows = [
+        terminal('flash-good', api_cache_read_tokens_sum=0, finish_reason_last=RESPONSE_SENTINEL),
+        terminal('flash-partial', **partial),
+        terminal('jev-good'),
+        terminal('shadow-duplicate'),
+        terminal('shadow-mixed'),
+        terminal('shadow-ineligible'),
+        terminal('terminal-duplicate'),
+        terminal('terminal-conflict'),
+        terminal('terminal-rejected'),
+        *(terminal(label, **extra) for label, extra in invalid_terminals.items()),
+        terminal('unknown'),
+        terminal('wrong-db-source'),
+        terminal('privacy'),
+        terminal('wrong-mode'),
+        terminal('flash-good', generation=next_gen),
+        terminal('flash-good', generation=terminal_only_gen),
+        terminal('invalid-generation', generation=f'{SESSION_SENTINEL} ?'),
+    ]
+    duplicate_terminals = [
+        terminal('terminal-duplicate'),
+        terminal('terminal-conflict', status='interrupted', **partial),
+        terminal('terminal-rejected', unexpected=TOOL_ARGS_SENTINEL),
+    ]
+    for dest, rows in (
+        (x_shadow / 'shadow-2026-10-06.jsonl', shadow_rows),
+        (x_shadow / 'shadow-2026-10-07.jsonl', duplicate_shadows),
+        (x_outcomes / 'turn-outcome-2026-10-06.jsonl', terminal_rows),
+        (x_outcomes / 'turn-outcome-2026-10-07.jsonl', duplicate_terminals),
+    ):
+        dest.write_text('\n'.join(json.dumps(row) for row in rows) + '\n', encoding='utf-8')
+
+    proc5 = subprocess.run([sys.executable, str(TOOL), '--generation', 'all', '--log-dir', str(x_shadow),
+                            '--state-db', str(x_db), '--prospective-telemetry', str(x_outcomes)],
+                           capture_output=True, text=True, env=w_env)
+    chk('X0 analyzer runs on mixed input partitions', proc5.returncode == 0, proc5.stderr[-300:])
+    if proc5.returncode == 0:
+        x_result = json.loads(proc5.stdout)
+        x_aggregate = x_result['PROSPECTIVE_OUTCOME_TELEMETRY']
+        generations = x_aggregate['PER_GENERATION']
+        x = generations[GEN]
+        by_engine = x['PER_ENGINE']
+        flash = by_engine['deepseek_flash']
+        possible = ('ADMITTED_SHADOW_TURNS', 'TERMINAL_OUTCOMES', 'MATCHED_TERMINAL_OUTCOMES',
+                    'MISSING_TERMINAL_OUTCOMES', 'UNMATCHED_TERMINAL_OUTCOMES')
+        chk('X1 only one-to-one rows count as matched or admitted', tuple(x[k] for k in possible)
+            == (13, 21, 3, 10, 18), tuple(x[k] for k in possible))
+        chk('X2 both coverage identities hold everywhere',
+            all(g['ADMITTED_SHADOW_TURNS'] == g['MATCHED_TERMINAL_OUTCOMES'] + g['MISSING_TERMINAL_OUTCOMES']
+                and g['TERMINAL_OUTCOMES'] == g['MATCHED_TERMINAL_OUTCOMES'] + g['UNMATCHED_TERMINAL_OUTCOMES']
+                for g in [*generations.values(), *(e for g in generations.values() for e in g['PER_ENGINE'].values())]))
+        chk('X3 identical, conflicting and ineligible duplicates block either side',
+            x['AMBIGUOUS_SHADOW_DIGESTS'] == 3 and x['AMBIGUOUS_TERMINAL_DIGESTS'] == 3
+            and x['UNMATCHED_TERMINAL_ROWS_BY_REASON'] == {
+                'ambiguous_terminal_digest': 5, 'ambiguous_shadow_digest': 3, 'no_admitted_shadow': 4,
+                'terminal_outside_cohort': 3, 'terminal_duration_mismatch': 1, 'terminal_quality_mismatch': 2,
+            }, x['UNMATCHED_TERMINAL_ROWS_BY_REASON'])
+        chk('X4 ineligible and unknown shadow keys cannot assign an engine',
+            x['EXCLUDED_SHADOW_DIGESTS_BY_REASON'] == {
+                'ambiguous_shadow_digest': 3, 'shadow_outside_cohort': 3, 'unknown_shadow_engine': 1,
+            } and x['UNASSIGNED_TERMINAL_OUTCOMES'] == 7, x['EXCLUDED_SHADOW_DIGESTS_BY_REASON'])
+        chk('X5 engines retain independent denominators, including a missing-only engine',
+            set(by_engine) == {'deepseek_flash', 'jev', 'rules'}
+            and tuple(flash[k] for k in possible) == (11, 13, 2, 9, 11)
+            and tuple(by_engine['jev'][k] for k in possible) == (1, 1, 1, 0, 0)
+            and tuple(by_engine['rules'][k] for k in possible) == (1, 0, 0, 1, 0), by_engine.keys())
+        exact, partial = (flash['metrics_by_attribution_quality'][label]
+                          for label in ('EXACT_PROSPECTIVE', 'PARTIAL_PROSPECTIVE'))
+        chk('X6 only legitimately matched Flash records enter its two quality buckets',
+            exact['turns'] == partial['turns'] == 1
+            and exact['cache_read_zero_or_unreported_turns'] == partial['cache_read_positive_value_turns'] == 1
+            and exact['cache_read_positive_value_turns'] == 0 and exact['finish_reason_distribution'] == {'other': 1})
+        chk('X7 all discovers new generations and retains same digest independently per generation',
+            set(generations) == {GEN, next_gen, terminal_only_gen}
+            and generations[next_gen]['PER_ENGINE']['local']['MATCHED_TERMINAL_OUTCOMES'] == 1
+            and generations[terminal_only_gen]['UNMATCHED_TERMINAL_OUTCOMES'] == 1
+            and generations[terminal_only_gen]['ADMITTED_SHADOW_TURNS'] == 0)
+        chk('X8 only safe labels and closed failure reasons reach the output',
+            set(x_result['GENERATION_DISTRIBUTION']) == {GEN, next_gen, 'unknown_generation'}
+            and x_aggregate['REJECTED_BY_REASON'] == {'invalid_generation': 1, 'unexpected_field': 1}
+            and 'fx-X' not in proc5.stdout and not any(s in proc5.stdout for s in ALL_SENTINELS))
 
     report()
     return 1 if FAILS else 0

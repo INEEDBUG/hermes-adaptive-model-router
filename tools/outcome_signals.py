@@ -28,19 +28,19 @@ from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import hashlib
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 CANONICAL = "canonical-dff8b11"
-LEGACY = "legacy_unversioned"
+UNKNOWN_GENERATION = "unknown_generation"
 
 
 def _load_sibling(name: str, filename: str):
@@ -247,7 +247,7 @@ def turn_boundary(db: StateDB, sessions: dict) -> dict:
 # ------------------------------------------------------------------ join coverage
 def join_coverage(records: list, sources: dict, shadow_stats, generation: str) -> dict:
     rows = [r for r in records
-            if (r.get("deployment_generation") or shadow_stats.GENERATION_LEGACY) == generation
+            if shadow_stats.generation_of(r) == generation
             and r.get("platform") == "feishu" and r.get("turn_origin") == "user"
             and not shadow_stats.classify(r, sources).startswith("excluded")]
     by_session = collections.defaultdict(list)
@@ -304,20 +304,16 @@ def join_coverage(records: list, sources: dict, shadow_stats, generation: str) -
 
 # ------------------------------------------------------------------ prospective telemetry
 OUTCOME_SCHEMA = "turn-outcome-v1"
-# A record may only carry these keys. Anything else is reported as an unexpected field and its
-# value is never echoed, so a future schema drift cannot smuggle content into an aggregate.
-OUTCOME_KEYS = frozenset({
-    "schema_version", "deployment_generation", "platform", "turn_origin", "turn_correlation",
-    "actual_model_first", "actual_model_last", "model_switch_count", "terminal_status",
-    "duration_ms", "api_request_count", "api_success_count", "api_error_count",
-    "retry_count_observed", "api_input_tokens_sum", "api_output_tokens_sum",
-    "api_cache_read_tokens_sum", "api_cache_write_tokens_sum", "api_input_tokens_max_request",
-    "api_output_tokens_max_request", "api_cache_read_tokens_max_request",
-    "api_cache_write_tokens_max_request", "api_prompt_tokens_max_request", "api_duration_ms_sum",
-    "api_duration_ms_max", "finish_reason_last", "runtime_error_observed",
-    "interrupted_observed", "attribution_quality",
+_OUTCOME_FILE = re.compile(r"turn-outcome-[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")
+_TURN_DIGEST = re.compile(r"[0-9a-f]{64}")
+_FINISH_REASONS = frozenset({
+    "stop", "length", "tool_calls", "function_call", "content_filter",
+    "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn",
+    "refusal", "incomplete",
 })
-OUTCOME_STATUSES = ("completed", "interrupted")
+_CACHE_USAGE_LIMIT = ("turn-outcome-v1 cannot distinguish a zero cache-read value from absent "
+                      "provider usage. Positive values are observed cache-read tokens; zero does "
+                      "not establish a hit or a miss, and no hit rate is available.")
 
 
 def _quantiles(values: list) -> dict:
@@ -372,6 +368,9 @@ def _structural_summary(rows: list) -> dict:
             [int(r.get("api_output_tokens_sum") or 0) for r in rows]),
         "api_cache_read_tokens_sum": _quantiles_or_none(
             [int(r.get("api_cache_read_tokens_sum") or 0) for r in rows]),
+        "cache_read_positive_value_turns": sum(1 for r in rows if r["api_cache_read_tokens_sum"] > 0),
+        "cache_read_zero_or_unreported_turns": sum(1 for r in rows if r["api_cache_read_tokens_sum"] == 0),
+        "cache_usage_limit": _CACHE_USAGE_LIMIT,
         "api_cache_write_tokens_sum": _quantiles_or_none(
             [int(r.get("api_cache_write_tokens_sum") or 0) for r in rows]),
         "api_prompt_tokens_max_request": _quantiles_or_none(
@@ -389,104 +388,200 @@ def _structural_summary(rows: list) -> dict:
         "terminal_status_distribution": dict(collections.Counter(
             str(r.get("terminal_status")) for r in rows)),
         "finish_reason_distribution": dict(collections.Counter(
-            str(r.get("finish_reason_last")) for r in rows)),
+            _finish_reason_label(r["finish_reason_last"]) for r in rows)),
     }
 
 
-def prospective_aggregate(paths: list, coverage: dict, records: list, sources: dict,
-                          shadow_stats) -> dict:
-    """Aggregate the prospective per-turn outcome records, without exposing any identifier.
+def _finish_reason_label(reason: str | None) -> str:
+    if reason is None:
+        return "unreported"
+    return reason if reason in _FINISH_REASONS else "other"
 
-    ``turn_correlation`` is a local digest: it is used only to decide whether a record matches an
-    admitted shadow turn of the same generation, and the digests themselves are never printed.
-    Validation is delegated to ``router/outcome.py`` so the writer and the analyzer cannot drift;
-    a rejected record is counted by closed reason and its value is never echoed.
+
+def _terminal_boundary(record: dict, validator) -> str | None:
+    if (record["platform"], record["turn_origin"], record["outcome_scope"]) != (
+            "feishu", "user", validator.OUTCOME_SCOPE):
+        return "terminal_outside_cohort"
+    if record["duration_semantics"] != validator.DURATION_SEMANTIC:
+        return "terminal_duration_mismatch"
+    reasons = record["attribution_quality_reasons"]
+    expected = validator.PARTIAL_PROSPECTIVE if reasons else validator.EXACT_PROSPECTIVE
+    if (record["attribution_quality"] != expected
+            or record["request_identity_saturated"] != (validator.REASON_IDENTITY_SATURATED in reasons)):
+        return "terminal_quality_mismatch"
+    return None
+
+
+def _coverage_summary(admitted: int, matched: list, unmatched: list, validator) -> dict:
+    return {
+        "ADMITTED_SHADOW_TURNS": admitted,
+        "TERMINAL_OUTCOMES": len(matched) + len(unmatched),
+        "MATCHED_TERMINAL_OUTCOMES": len(matched),
+        "MISSING_TERMINAL_OUTCOMES": admitted - len(matched),
+        "UNMATCHED_TERMINAL_OUTCOMES": len(unmatched),
+        "metrics_by_attribution_quality": {
+            quality: _structural_summary([r for r in matched if r["attribution_quality"] == quality])
+            for quality in validator.ATTRIBUTION_QUALITIES
+        },
+    }
+
+
+def _match_generation(shadow_groups: dict, terminal_groups: dict, sources: dict, shadow_stats, validator) -> dict:
+    admitted = {}
+    shadow_excludes = collections.Counter()
+    ambiguous_shadows = set()
+    for digest, rows in shadow_groups.items():
+        if len(rows) > 1:
+            ambiguous_shadows.add(digest)
+            shadow_excludes["ambiguous_shadow_digest"] += 1
+            continue
+        rec = rows[0]
+        engine = shadow_stats.decision_engine(rec)
+        if not shadow_stats.is_feishu_shadow(rec, sources) or rec.get("route") == "LOCAL_PRIVACY_FALLBACK":
+            shadow_excludes["shadow_outside_cohort"] += 1
+        elif engine == "unknown":
+            shadow_excludes["unknown_shadow_engine"] += 1
+        else:
+            admitted[digest] = engine
+
+    matched, unmatched = [], []
+    matched_by_engine = collections.defaultdict(list)
+    unmatched_by_engine = collections.defaultdict(list)
+    unmatched_reasons = collections.Counter()
+    ambiguous_terminals = 0
+    for digest, rows in terminal_groups.items():
+        duplicate = len(rows) > 1
+        ambiguous_terminals += duplicate
+        engine = admitted.get(digest)
+        for rec, invalid in rows:
+            if invalid:
+                continue
+            if duplicate:
+                reason = "ambiguous_terminal_digest"
+            elif digest in ambiguous_shadows:
+                reason = "ambiguous_shadow_digest"
+            elif not engine:
+                reason = "no_admitted_shadow"
+            else:
+                reason = _terminal_boundary(rec, validator)
+            if reason:
+                unmatched.append(rec)
+                unmatched_reasons[reason] += 1
+                if engine:
+                    unmatched_by_engine[engine].append(rec)
+            else:
+                matched.append(rec)
+                matched_by_engine[engine].append(rec)
+
+    return {
+        **_coverage_summary(len(admitted), matched, unmatched, validator),
+        "ADMITTED_SHADOW_TURNS_SEMANTIC": ("one eligible human Feishu shadow row with a known engine "
+                                          "per generation and digest across all shadow rows"),
+        "MATCHED_TERMINAL_SEMANTIC": ("one schema-valid terminal row for that generation and digest "
+                                      "across all outcome input, with matching cohort and quality markers"),
+        "MISSING_TERMINAL_IS_SUCCESS": "NO",
+        "UNMATCHED_TERMINAL_SEMANTIC": "schema-valid terminal rows without an eligible one-to-one match",
+        "UNMATCHED_TERMINAL_OUTCOMES_VISIBLE": "YES",
+        "UNMATCHED_TERMINAL_ROWS_BY_REASON": dict(unmatched_reasons),
+        "UNASSIGNED_TERMINAL_OUTCOMES": len(unmatched) - sum(map(len, unmatched_by_engine.values())),
+        "AMBIGUOUS_SHADOW_DIGESTS": len(ambiguous_shadows),
+        "AMBIGUOUS_TERMINAL_DIGESTS": ambiguous_terminals,
+        "EXCLUDED_SHADOW_DIGESTS_BY_REASON": dict(shadow_excludes),
+        "TERMINAL_COVERAGE_DENOMINATOR": "ADMITTED_SHADOW_TURNS",
+        "TERMINAL_COVERAGE_FORMULA": "MATCHED_TERMINAL_OUTCOMES / ADMITTED_SHADOW_TURNS",
+        "ATTRIBUTION_QUALITY_DECLARED": list(validator.ATTRIBUTION_QUALITIES),
+        "EXACT_AND_PARTIAL_MIXING_FORBIDDEN": "YES",
+        "UNMATCHED_TERMINAL_OUTCOME_SIGNALS": _structural_summary(unmatched),
+        "PER_ENGINE": {
+            engine: _coverage_summary(count, matched_by_engine[engine], unmatched_by_engine[engine], validator)
+            for engine, count in sorted(collections.Counter(admitted.values()).items())
+        },
+        "PER_ENGINE_SEMANTIC": ("engine is inferred from the unique eligible shadow row; the terminal "
+                                "schema has no engine. Unassigned terminal rows stay at generation level."),
+        "DURATION_SEMANTIC": validator.DURATION_SEMANTIC,
+        "duration_ms_definition": ("accumulator open (after admission, just before the routing "
+                                   "submission) to observed terminal hook. Excludes time from message "
+                                   "arrival to admission and does not measure model latency."),
+    }
+
+
+def prospective_aggregate(paths: list, coverage: dict | None, records: list, sources: dict,
+                           shadow_stats) -> dict:
+    """Associate one shadow row and one terminal row for the same generation and digest.
+
+    Rejected terminal rows with a usable key can still make that key ambiguous.
     """
     validator = _load_outcome_module()
-    accepted, rejects, parse_failed = [], {}, 0
+    shadows = collections.defaultdict(lambda: collections.defaultdict(list))
+    terminals = collections.defaultdict(lambda: collections.defaultdict(list))
+    generations = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        gen = shadow_stats.generation_of(rec)
+        if gen == UNKNOWN_GENERATION:
+            continue
+        generations.add(gen)
+        turn_id = rec.get("turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            shadows[gen][validator._correlation(turn_id)].append(rec)
+
+    accepted, rejects, parse_failed = 0, collections.Counter(), 0
     for p in paths:
-        for line in pathlib.Path(p).read_text(errors="replace").splitlines():
+        for line in pathlib.Path(p).read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
-            except Exception:
+            except (ValueError, RecursionError):
                 parse_failed += 1
                 continue
             reason = validator.validate_record(rec)
+            if isinstance(rec, dict):
+                gen = shadow_stats.generation_of(rec)
+                digest = rec.get("turn_correlation")
+                if gen == UNKNOWN_GENERATION and not reason:
+                    reason = "invalid_generation"
+                if gen != UNKNOWN_GENERATION and isinstance(digest, str) and _TURN_DIGEST.fullmatch(digest):
+                    if not reason:
+                        generations.add(gen)
+                    terminals[gen][digest].append((rec, reason))
             if reason:
-                rejects[reason] = rejects.get(reason, 0) + 1
+                rejects[reason] += 1
             else:
-                accepted.append(rec)
+                accepted += 1
 
-    by_generation = {}
-    for gen in coverage:
-        gen_rows = [r for r in accepted if (r.get("deployment_generation") or "") == gen]
-        admitted = [r for r in records
-                    if (r.get("deployment_generation") or shadow_stats.GENERATION_LEGACY) == gen
-                    and r.get("platform") == "feishu" and r.get("turn_origin") == "user"
-                    and r.get("route") != "LOCAL_PRIVACY_FALLBACK"
-                    and not shadow_stats.classify(r, sources).startswith("excluded")]
-        admitted_digests = {hashlib.sha256(str(r.get("turn_id") or "").encode()).hexdigest()
-                            for r in admitted}
-        matched = [r for r in gen_rows if r.get("turn_correlation") in admitted_digests]
-        unmatched = [r for r in gen_rows if r.get("turn_correlation") not in admitted_digests]
-        matched_digests = {r.get("turn_correlation") for r in matched}
-        missing = max(0, len(admitted_digests) - len(matched_digests))
-        split = {}
-        for quality in ("EXACT_PROSPECTIVE", "PARTIAL_PROSPECTIVE"):
-            split[quality] = _structural_summary(
-                [r for r in matched if r.get("attribution_quality") == quality])
-        by_generation[gen] = {
-            # ---- coverage: matched counts against the routing denominator -------------------
-            "ADMITTED_SHADOW_TURNS": len(admitted),
-            "ADMITTED_SHADOW_TURNS_SEMANTIC": ("shadow observations of this generation that passed the "
-                                               "human-turn boundary and produced a routing attempt "
-                                               "(privacy fallbacks excluded)"),
-            "TERMINAL_OUTCOMES": len(gen_rows),
-            "MATCHED_TERMINAL_OUTCOMES": len(matched),
-            "MATCHED_TERMINAL_SEMANTIC": ("records whose turn_correlation hashes back to an admitted shadow "
-                                          "turn of this generation"),
-            "MISSING_TERMINAL_OUTCOMES": missing,
-            "MISSING_TERMINAL_IS_SUCCESS": "NO",
-            "UNMATCHED_TERMINAL_OUTCOMES": len(unmatched),
-            "UNMATCHED_TERMINAL_SEMANTIC": ("records with no matching admitted shadow turn of this generation "
-                                            "(other generation, other platform, a turn that never produced a "
-                                            "routing attempt, or a record kept from a failed generation)"),
-            "UNMATCHED_TERMINAL_OUTCOMES_VISIBLE": "YES",
-            "TERMINAL_COVERAGE_DENOMINATOR": "ADMITTED_SHADOW_TURNS",
-            "TERMINAL_COVERAGE_FORMULA": ("MATCHED_TERMINAL_OUTCOMES / ADMITTED_SHADOW_TURNS; "
-                                          "len(all outcome rows) is never used as the matched count"),
-            "ATTRIBUTION_QUALITY_DECLARED": ["EXACT_PROSPECTIVE", "PARTIAL_PROSPECTIVE"],
-            "EXACT_AND_PARTIAL_MIXING_FORBIDDEN": "YES",
-            "metrics_by_attribution_quality": split,
-            "UNMATCHED_TERMINAL_OUTCOME_SIGNALS": _structural_summary(unmatched),
-            "DURATION_SEMANTIC": validator.DURATION_SEMANTIC,
-            "duration_ms_definition": ("accumulator open (after admission, just before the routing "
-                                       "submission) -> observed terminal hook; it is not user-perceived "
-                                       "latency, not the full wall time from message arrival, and not "
-                                       "model latency"),
-        }
+    selected = generations if coverage is None else (
+        g for g in coverage
+        if isinstance(g, str) and g != UNKNOWN_GENERATION
+        and shadow_stats.generation_of({"deployment_generation": g}) == g
+    )
+    by_generation = {
+        gen: _match_generation(shadows[gen], terminals[gen], sources, shadow_stats, validator)
+        for gen in sorted(selected)
+    }
     return {
-        "FILES": [pathlib.Path(p).name for p in paths],
-        "RECORDS_LINES": len(accepted) + sum(rejects.values()) + parse_failed,
-        "RECORDS_ACCEPTED": len(accepted),
+        "FILES": [name if _OUTCOME_FILE.fullmatch(name) else "other"
+                  for name in (pathlib.Path(p).name for p in paths)],
+        "RECORDS_LINES": accepted + sum(rejects.values()) + parse_failed,
+        "RECORDS_ACCEPTED": accepted,
         "RECORDS_REJECTED": sum(rejects.values()) + parse_failed,
         "REJECTED_BY_REASON": dict(sorted(rejects.items())),
         "REJECTED_UNPARSEABLE_LINES": parse_failed,
         "REJECTED_SCHEMA_RECORDS": rejects.get(validator.REJECT_UNKNOWN_SCHEMA, 0),
         "REJECTED_UNEXPECTED_FIELD_RECORDS": rejects.get(validator.REJECT_UNEXPECTED_FIELD, 0),
-        "VALIDATOR": "router/outcome.py:validate_record (canonical; the analyzer owns no second schema)",
+        "VALIDATOR": "router/outcome.py:validate_record (canonical schema); analyzer association checks",
         "SCHEMA_VERSION_EXPECTED": OUTCOME_SCHEMA,
         "TERMINAL_STATUS_ENUM": list(validator.TERMINAL_STATUSES),
         "ATTRIBUTION_QUALITY_ENUM": list(validator.ATTRIBUTION_QUALITIES),
         "DEGRADATION_REASON_ENUM": list(validator.DEGRADATION_REASONS),
+        "CACHE_USAGE_LIMIT": _CACHE_USAGE_LIMIT,
         "MISSING_TERMINAL_IS_SUCCESS": "NO",
         "EXACTNESS_NEVER_SILENTLY_FALSE": "YES",
         "PER_GENERATION": by_generation,
         "CORRELATION_NOT_CAUSATION": "YES",
         "no_identifier_in_output": ("raw turn ids and correlation digests are never printed, and a "
-                                    "rejected record's value is never echoed"),
+                                  "rejected record's value is never echoed"),
     }
 
 
@@ -602,13 +697,21 @@ def main(argv=None) -> int:
         print(f"cannot load shadow_stats.py: {exc}", file=sys.stderr)
         return 2
 
+    requested_generation = None
+    if args.generation != "all":
+        requested_generation = shadow_stats.generation_of({"deployment_generation": args.generation})
+        if not args.generation.strip() or requested_generation == UNKNOWN_GENERATION:
+            ap.error("invalid deployment generation")
+
     records = []
     for p in sorted(pathlib.Path(args.log_dir).glob("shadow-*.jsonl")):
-        for line in p.read_text(errors="replace").splitlines():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip():
                 try:
-                    records.append(json.loads(line))
-                except Exception:
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        records.append(rec)
+                except (ValueError, RecursionError):
                     pass
     db = StateDB(pathlib.Path(args.state_db))
     if not db.ok:
@@ -626,8 +729,7 @@ def main(argv=None) -> int:
                 except Exception:
                     pass
 
-    gens = collections.Counter(r.get("deployment_generation") or shadow_stats.GENERATION_LEGACY
-                               for r in records)
+    gens = collections.Counter(shadow_stats.generation_of(r) for r in records)
     out = {
         "RECORDS_TOTAL": len(records),
         "GENERATION_DISTRIBUTION": dict(gens),
@@ -662,11 +764,11 @@ def main(argv=None) -> int:
             "reconstructible per turn after the fact",
         ],
     }
-    gens_to_do = [CANONICAL, LEGACY] if args.generation == "all" else [args.generation]
-    coverage = {}
-    for g in gens_to_do:
-        if g in gens:
-            coverage[g] = join_coverage(records, sources, shadow_stats, g)
+    coverage = {
+        g: join_coverage(records, sources, shadow_stats, g)
+        for g in sorted(gens)
+        if g != UNKNOWN_GENERATION and requested_generation in (None, g)
+    }
     out["HISTORICAL_OUTCOME_JOIN_COVERAGE"] = coverage
     canon_cov = coverage.get(CANONICAL, {})
     out["STRUGGLE_STRUCTURE"] = struggle_structure(canon_cov, [])
@@ -682,15 +784,17 @@ def main(argv=None) -> int:
         default_dir = pathlib.Path(args.log_dir) / "outcomes"
         if default_dir.is_dir():
             telemetry_paths = sorted(default_dir.glob("turn-outcome-*.jsonl"))
-    if telemetry_paths:
+    if telemetry_paths or coverage or requested_generation is not None:
+        selected = None if requested_generation is None else {requested_generation: None}
         out["PROSPECTIVE_OUTCOME_TELEMETRY"] = prospective_aggregate(
-            telemetry_paths, coverage, records, sources, shadow_stats)
+            telemetry_paths, selected, records, sources, shadow_stats)
     out["PER_REQUEST_USAGE_AVAILABLE"] = "YES"
     out["PER_TURN_BILLED_USAGE_AVAILABLE_PROSPECTIVELY"] = "YES"
     out["PER_TURN_CONTEXT_SNAPSHOT_AVAILABLE"] = "NO"
     out["PER_TURN_CACHE_READ_SUM_AVAILABLE"] = "YES"
     out["PER_TURN_CACHE_WRITE_SUM_AVAILABLE"] = "YES"
     out["PER_TURN_CACHE_HIT_BOOLEAN_AVAILABLE"] = "NO"
+    out["PER_TURN_CACHE_USAGE_LIMIT"] = _CACHE_USAGE_LIMIT
     out["CACHE_SWITCH_COUNTERFACTUAL_COST"] = "NO"
     out["RETROSPECTIVE_NOTE"] = ("exact per-turn aggregates are unavailable for multi-turn sessions, and the "
                                  "single-turn subset is tiny and biased, so no incidence or median difference "

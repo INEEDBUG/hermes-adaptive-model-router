@@ -530,7 +530,8 @@ The accumulator opens only after the human-provenance gate, a structurally usabl
 internal marker invariant, a built dossier and the privacy decision — and immediately before
 ``shadow.submit``. A turn that stops earlier (empty message, marker violation, privacy fallback)
 has **no outcome record at all**, so it can never be an unmatched outcome dragging a denominator
-down. The analyzer reports three separate numbers instead of one mixed one::
+down. A refused or dropped submission can still leave an outcome with no shadow
+record. The analyzer reports four counts.
 
     ADMITTED_SHADOW_TURNS           shadow observations of the generation that reached a routing attempt
     MATCHED_TERMINAL_OUTCOMES       records whose correlation hashes back to such a turn
@@ -539,6 +540,25 @@ down. The analyzer reports three separate numbers instead of one mixed one::
 
 ``TERMINAL_COVERAGE_FORMULA = MATCHED_TERMINAL_OUTCOMES / ADMITTED_SHADOW_TURNS`` — ``len(all rows)``
 is never used as the matched count.
+
+For a single-engine review run `tools/outcome_signals.py --generation <generation>`
+with the full shadow log directory, session database and matching outcome files.
+Read `PROSPECTIVE_OUTCOME_TELEMETRY.PER_GENERATION[gen].PER_ENGINE[engine]`.
+Do not prefilter files by engine, source or success. Version 1 terminal rows
+carry no engine. Only a unique eligible shadow row can supply one.
+
+The comparison groups all rows by generation and turn digest before checking
+eligibility. Repeated shadow keys are excluded from the denominator and counted
+in `AMBIGUOUS_SHADOW_DIGESTS`. Repeated terminal keys cannot supply a match, even
+when the second row has the same values or fails validation with a recognizable
+key. In that case an admitted turn remains missing. Check both ambiguity counts,
+the rejection counts and `UNASSIGNED_TERMINAL_OUTCOMES` before using a coverage
+ratio. With no admitted observations the ratio is undefined.
+
+The session store must corroborate the Feishu source. Both sides must describe
+the same human turn. A mismatched scope, duration convention or contradictory
+attribution markers leave the terminal unmatched. Zero cache reads in older
+records can also mean no usage was reported. They cannot establish a miss.
 
 ### 4. Duration, switches, quality and the day partition
 
