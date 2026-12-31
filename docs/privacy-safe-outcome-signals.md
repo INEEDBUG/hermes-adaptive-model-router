@@ -1,9 +1,13 @@
 # Privacy-safe outcome signals
 
-## Production status — authoritative
+## Evidence boundary
+
+The [six-hook Hermes 1.1.2 candidate](#hermes-112-branch-candidate) has been tested
+offline. Its collection behavior still needs validation on real traffic. The
+record below describes a **historical five-hook deployment**.
 
 ```
-PRODUCTION STATUS = DEPLOYED_AND_CANARY_VALIDATED
+HISTORICAL STATUS = DEPLOYED_AND_CANARY_VALIDATED
 runtime           = 922bd11aa3e019059acfc0195bf7dd1b24bc5e9c
 generation        = canonical-922bd11
 Router            = shadow
@@ -12,15 +16,10 @@ G1                = INSUFFICIENT
 NATURAL CANARY    = PASS (real human turn, the first one after the static deployment)
 ```
 
-**Exact prospective per-turn structural outcomes begin only from `canonical-922bd11` onward.** No
-historical generation is re-labelled exact, and nothing in this document is a routing-correctness
-label.
-
-Sections 1–12 below are the **historical pre-deployment findings and design record**: they explain
-what Hermes could and could not produce *before* this deployment, and why the instrumentation was
-required. They are kept so that no later phase can quietly upgrade an argument into a verdict. The
-authoritative description of what runs today is the section
-*“Prospective telemetry — deployed and canary-validated”*.
+The first recorded canary confirms one historical match. Older zero-valued
+usage fields cannot be corrected retrospectively. Sections 1–12 preserve the
+historical audit and its limitations. No observation here establishes which
+router choice would have produced a better answer.
 
 ## 1. The boundary this phase must never cross
 
@@ -259,12 +258,12 @@ verdict.
 python3 tools/outcome_signals.py --generation all
 python3 tools/outcome_signals.py --generation canonical-922bd11 --json /path/outside/the/deployment.json
 python3 tools/routing_quality.py --generation canonical-922bd11 --outcome-aggregate /path/aggregate.json
+```
 
 Use the generation you actually mean: prospective per-turn outcome records exist only from
 `canonical-922bd11` onward, so a prospective analysis that names an older generation is asking about
 a cohort that has no such records. Historical cohorts stay addressable by naming them explicitly
 (for example `--generation legacy_unversioned`).
-```
 
 `tools/outcome_signals.py` is read-only, offline, generation-aware, refuses to replicate a session
 aggregate onto sibling turns, emits no turn or session identifier, and reports `attribution_quality`
@@ -281,17 +280,48 @@ the routing-quality analyser.
 `G1_REAL_TRAFFIC_SAMPLE` remains `INSUFFICIENT`: struggle features do not add sample breadth,
 longitudinal evidence, concurrency coverage or context/cache instrumentation.
 
-# Prospective telemetry — deployed and canary-validated
+# Prospective telemetry
 
-**Deployed to production and validated on a real natural human turn.** Production runs generation
-`canonical-922bd11` (runtime SHA `922bd11aa3e019059acfc0195bf7dd1b24bc5e9c`) in `shadow` with Auto
-disabled and `JEV_AUTO_APPROVED` absent; the plugin registers the five hooks described below.
+## Hermes 1.1.2 branch candidate
+
+This candidate has offline evidence only. The older five-hook deployment described
+below does not establish collection on Hermes 1.1.2. Run
+`python3 tests/test_hook_contract.py --hermes-root PATH_TO_CLEAN_V1.1.2`
+to check a clean upstream tree before and after applying the origin patch in a
+temporary copy. CI uses the same pinned checkout as the admission tests.
+
+The plugin registers six hooks. A reply reaching `post_llm_call` produces the
+existing `completed` observation. It cannot prove task success or delivery.
+In the patched gateway the stop notification carries a reusable routing key.
+The observer ignores it and uses `on_session_end` to close an open turn only
+when its exact ID matches, `interrupted` is true and `completed` and `failed`
+are both false. Missing or conflicting status leaves the outcome unresolved.
+The legacy observer retains its unique session-key check.
+
+A successful response needs nonnegative integers for input, output, cache read
+and cache write tokens. An absent or invalid bucket adds `usage_incomplete`
+and downgrades the entire turn to `PARTIAL_PROSPECTIVE`. Valid subtotals remain
+in the record. The analyzer excludes incomplete turns and turns without a
+successful response from usage quantiles. See `usage_summary_turns`,
+`usage_incomplete_turns` and `no_successful_response_turns` for the counts.
+An explicit zero in the normalized hook payload can be counted, although it
+does not establish what the provider measured before normalization.
+
+Use the matching reader. Older strict readers can reject the new reason, and
+the new reader cannot recover missing usage from earlier zero-valued records.
+Compare each deployment generation separately.
+
+## Historical five-hook deployment
+
+Generation `canonical-922bd11` (runtime SHA `922bd11aa3e019059acfc0195bf7dd1b24bc5e9c`)
+ran in `shadow` with Auto disabled and `JEV_AUTO_APPROVED` absent. The following
+observations refer to that deployment.
 
 The first real human turn after that deployment produced exactly one routing observation and exactly
 one matching `turn-outcome-v1` record: `outcome_scope = routing_attempt`,
 `terminal_status = completed`, `attribution_quality = EXACT_PROSPECTIVE`, no degradation reason,
-content-blind, no model switch. Exact per-turn structural outcome evidence therefore accumulates
-**from `canonical-922bd11` onwards**; earlier generations stay inexact and are never re-labelled.
+content-blind, no model switch. This confirms the historical record shape. It
+cannot establish usage completeness or coverage in another generation.
 
 ```
 turn-outcome-v1              = DEPLOYED
@@ -315,8 +345,8 @@ quality, and none of them proves that a counterfactual model would have succeede
 
 Read this part with the following consequences in mind:
 
-* per-turn exact figures start existing only **from `canonical-922bd11` onwards**; nothing here makes
-  the historical records exact retroactively;
+* the first matched record came from `canonical-922bd11`. Check attribution
+  and usage completeness separately for every generation.
 * `missing terminal != success` — a turn whose terminal hook was never observed leaves no record,
   and analytics must keep the gap visible (`ADMITTED_SHADOW_TURNS - TERMINAL_OUTCOMES`);
 * billed usage is not context size: `api_input_tokens_sum` sums the **uncached** input bucket over
@@ -572,7 +602,7 @@ MODEL_SWITCH_COUNT  = TRANSITION count: increments exactly when the newly observ
                       never decides the count (A->B->A is 2, not 1), and the terminal hook passes
                       through the same logic instead of overwriting actual_model_last
 ATTRIBUTION_QUALITY = closed enum [EXACT_PROSPECTIVE, PARTIAL_PROSPECTIVE]; reasons are a closed
-                      enum [duplicate_hook_event, request_identity_saturated] — no free-form string
+                      enum [duplicate_hook_event, request_identity_saturated, usage_incomplete]
 OUTCOME_DAY_PARTITION = UTC (time.gmtime(); independent of the process timezone)
 ```
 
@@ -596,7 +626,7 @@ tests/test_hook_contract.py            proves the gate passes on a complete fixt
 tests/test_deployment_rehearsal.py     exports the candidate (git archive HEAD, plus a worktree
                                        overlay while uncommitted), loads it in a fresh process through
                                        a fake hook registry, isolated JEV_LOG_DIR and shadow state,
-                                       with sockets blocked: 5 hooks register, the routing observation
+                                       with sockets blocked: 6 hooks register, the routing observation
                                        is unchanged, one schema-valid record is appended, mode stays
                                        shadow, Auto never enabled, and nothing is installed
 ```

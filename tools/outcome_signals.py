@@ -348,8 +348,15 @@ def _quantiles_or_none(values: list) -> dict:
 
 def _structural_summary(rows: list) -> dict:
     """Content-free structural summary for one cohort of records."""
+    # A subtotal for a multi-request turn is never a measured per-turn total.
+    incomplete = _load_outcome_module().REASON_USAGE_INCOMPLETE
+    usage = [r for r in rows if r["api_success_count"] > 0
+             and incomplete not in r["attribution_quality_reasons"]]
     return {
         "turns": len(rows),
+        "usage_summary_turns": len(usage),
+        "usage_incomplete_turns": sum(incomplete in r["attribution_quality_reasons"] for r in rows),
+        "no_successful_response_turns": sum(r["api_success_count"] == 0 for r in rows),
         "observed_execution_duration_ms": _quantiles_or_none(
             [int(r.get("duration_ms") or 0) for r in rows]),
         "api_logical_call_count": _quantiles_or_none(
@@ -362,23 +369,18 @@ def _structural_summary(rows: list) -> dict:
             [int(r.get("api_error_count") or 0) for r in rows]),
         "retry_count_observed": _quantiles_or_none(
             [int(r.get("retry_count_observed") or 0) for r in rows]),
-        "api_input_tokens_sum": _quantiles_or_none(
-            [int(r.get("api_input_tokens_sum") or 0) for r in rows]),
-        "api_output_tokens_sum": _quantiles_or_none(
-            [int(r.get("api_output_tokens_sum") or 0) for r in rows]),
-        "api_cache_read_tokens_sum": _quantiles_or_none(
-            [int(r.get("api_cache_read_tokens_sum") or 0) for r in rows]),
-        "cache_read_positive_value_turns": sum(1 for r in rows if r["api_cache_read_tokens_sum"] > 0),
-        "cache_read_zero_or_unreported_turns": sum(1 for r in rows if r["api_cache_read_tokens_sum"] == 0),
+        "api_input_tokens_sum": _quantiles_or_none([r["api_input_tokens_sum"] for r in usage]),
+        "api_output_tokens_sum": _quantiles_or_none([r["api_output_tokens_sum"] for r in usage]),
+        "api_cache_read_tokens_sum": _quantiles_or_none([r["api_cache_read_tokens_sum"] for r in usage]),
+        "cache_read_positive_value_turns": sum(1 for r in usage if r["api_cache_read_tokens_sum"] > 0),
+        "cache_read_zero_or_unreported_turns": sum(1 for r in usage if r["api_cache_read_tokens_sum"] == 0),
         "cache_usage_limit": _CACHE_USAGE_LIMIT,
-        "api_cache_write_tokens_sum": _quantiles_or_none(
-            [int(r.get("api_cache_write_tokens_sum") or 0) for r in rows]),
-        "api_prompt_tokens_max_request": _quantiles_or_none(
-            [int(r.get("api_prompt_tokens_max_request") or 0) for r in rows]),
+        "api_cache_write_tokens_sum": _quantiles_or_none([r["api_cache_write_tokens_sum"] for r in usage]),
+        "api_prompt_tokens_max_request": _quantiles_or_none([r["api_prompt_tokens_max_request"] for r in usage]),
         "api_duration_ms_sum": _quantiles_or_none(
             [int(r.get("api_duration_ms_sum") or 0) for r in rows]),
         "cache_write_observed_turns": sum(
-            1 for r in rows if int(r.get("api_cache_write_tokens_sum") or 0) > 0),
+            1 for r in usage if r["api_cache_write_tokens_sum"] > 0),
         "runtime_error_observed_turns": sum(1 for r in rows if r.get("runtime_error_observed")),
         "retry_observed_turns": sum(1 for r in rows if int(r.get("retry_count_observed") or 0) > 0),
         "model_switch_observed_turns": sum(
@@ -404,6 +406,8 @@ def _terminal_boundary(record: dict, validator) -> str | None:
         return "terminal_outside_cohort"
     if record["duration_semantics"] != validator.DURATION_SEMANTIC:
         return "terminal_duration_mismatch"
+    if record["interrupted_observed"] != (record["terminal_status"] == "interrupted"):
+        return "terminal_interruption_mismatch"
     reasons = record["attribution_quality_reasons"]
     expected = validator.PARTIAL_PROSPECTIVE if reasons else validator.EXACT_PROSPECTIVE
     if (record["attribution_quality"] != expected
@@ -835,7 +839,7 @@ def hook_audit() -> dict:
     return {
         "RELIABLE_POST_TURN_HOOK_AVAILABLE": "PARTIAL",
         "HOOKS": [
-            {"hook": "post_llm_call", "exists": "YES", "when_fires": "once per turn, after the tool loop",
+            {"hook": "post_llm_call", "exists": "YES", "when_fires": "when a non-interrupted reply reaches output hooks",
              "can_join_turn": "YES (turn_id, session_id, task_id)", "content_free_metrics":
              "NO payload metrics (payload carries user/assistant text, which a recorder must ignore)",
              "risk": "skipped on some abnormal early exits; carrying content means a recorder must be "
@@ -857,13 +861,11 @@ def hook_audit() -> dict:
             {"hook": "agent_loop_stopped", "exists": "YES", "when_fires": "when a running turn is interrupted",
              "can_join_turn": "PARTIAL (session_key + platform + reason)",
              "content_free_metrics": "YES (reason, invalidation_reason)", "risk": "interruption only"},
-            {"hook": "on_session_end", "exists": "DOCUMENTED",
-             "when_fires": "documented as a turn/session terminal event carrying completed/failed/interrupted "
-                           "and turn_exit_reason",
-             "can_join_turn": "YES (turn_id) per the documented payload",
-             "content_free_metrics": "YES", "risk": "the plugin-visible fire site could not be confirmed from "
-                                                   "the read-only source audit, so it is reported as documented "
-                                                   "rather than verified"},
+            {"hook": "on_session_end", "exists": "SOURCE_V1_1_2",
+             "when_fires": "turn finalization or observer cleanup with an active turn",
+             "can_join_turn": "YES when a turn_id and explicit terminal flags are present",
+             "content_free_metrics": "YES", "risk": "source evidence only. Missing or conflicting "
+                                                   "flags do not establish an interruption."},
             {"hook": "context engine on_turn_complete", "exists": "YES",
              "when_fires": "per turn, from the finalization seam",
              "can_join_turn": "YES (turn_id, task_id, api_call_count, interrupted, failed, turn_exit_reason)",

@@ -115,10 +115,19 @@ jobs:
           sparse-checkout: |
             /agent/conversation_loop.py
             /agent/turn_api_request.py
+            /agent/api_request_hooks.py
+            /agent/turn_finalizer.py
+            /agent/turn_response_intake.py
+            /agent/turn_observer_lifecycle.py
+            /gateway/run_agent_cache.py
             /gateway/run_turn_runner.py
             /gateway/session_cli_turn.py
             /gateway/session_authority.py
             /hermes_cli/oneshot.py
+            /hermes_cli/plugins.py
+
+      - name: Verify observer hooks on unpatched and patched Hermes v1.1.2
+        run: python3 tests/test_hook_contract.py --hermes-root upstream-112
 
       - name: Verify patch and native admission against Hermes v1.1.2 (offline)
         run: python3 tests/test_origin_112.py --hermes-root upstream-112

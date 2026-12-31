@@ -10,10 +10,11 @@ same frozen-export shape a future runtime generation would hold — and then loa
 fresh process through a fake Hermes hook registry, with an isolated ``JEV_LOG_DIR`` and an isolated
 shadow state file. It proves what a deployment decision needs:
 
-* the plugin loads from the frozen export and registers all five hooks;
+* the plugin loads from the frozen export and registers all six hooks;
 * the existing ``pre_api_request`` routing behaviour is byte-for-byte the same observation as the
   working tree produces (same dossier hand-off arguments, same rejection counters);
 * the outcome hooks append one schema-valid record per admitted turn;
+* exact interruptions cannot close a different turn in the same session;
 * Auto is never enabled and the mode stays ``shadow``;
 * nothing opens a socket, and nothing is installed into the production plugin tree.
 
@@ -27,11 +28,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PRODUCTION_PLUGIN_TREE = pathlib.Path('/opt/data/plugins/jev-shadow-router')
 REQUIRED_HOOKS = ['pre_api_request', 'post_api_request', 'api_request_error', 'post_llm_call',
-                  'agent_loop_stopped']
+                  'agent_loop_stopped', 'on_session_end']
 
 FAKE_HERMES = {
     'hermes_cli/__init__.py': '',
@@ -67,6 +69,7 @@ import os
 import pathlib
 import socket
 import sys
+from types import ModuleType
 
 tree = pathlib.Path(sys.argv[1])
 log_dir = pathlib.Path(sys.argv[2])
@@ -183,6 +186,125 @@ report = {
     'outcome_log_files': sorted(p.name for p in (log_dir / 'outcomes').glob('*.jsonl'))
     if (log_dir / 'outcomes').is_dir() else [],
 }
+
+
+def check_interruption_path():
+    fixture_origin = ModuleType('agent.turn_origin')
+    fixture_origin.feishu_admission_receipt = lambda _: None
+    fixture_origin.verified_feishu_text = lambda: 'synthetic interruption fixture'
+    sys.modules[fixture_origin.__name__] = fixture_origin
+
+    first, second, write_failure, old = [turn_id + suffix for suffix in
+                                         ('-first-stop', '-second-stop', '-write-failure', '-old-stop')]
+    # Both accumulators share this id. A legacy stop would be sufficient to
+    # claim the second once the exact first turn has ended.
+    legacy_key = HUMAN['session_id']
+    clean_status = {'interrupted': True, 'completed': False, 'failed': False}
+    reads = []
+
+    class Sensitive:
+        def __str__(self):
+            reads.append('stringified')
+            raise AssertionError('terminal content read')
+
+        __repr__ = __str__
+        __bool__ = __str__
+
+    def open_turn(identity):
+        registry.invoke_hook('pre_api_request', **dict(HUMAN, turn_id=identity))
+
+    def end(identity, flags=clean_status):
+        sentinel = Sensitive()
+        registry.invoke_hook('on_session_end', turn_id=identity, **flags, user_message=sentinel,
+                             assistant_response=sentinel, conversation_history=sentinel, error=sentinel)
+
+    def correlation(identity):
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def terminals():
+        rows, rejects = outcome.read_records_strict(log_dir=log_dir)
+        assert not rejects['rejected'], rejects
+        observed = {r['turn_correlation']: (r['terminal_status'], r['interrupted_observed']) for r in rows}
+        assert len(observed) == len(rows)
+        return observed
+
+    finalized = outcome.finalize
+    calls = []
+
+    def tracked_finalize(payload, status):
+        calls.append((tuple(payload), status))
+        return finalized(payload, status)
+
+    outcome.finalize = tracked_finalize
+    try:
+        open_turn(first)
+        open_turn(second)
+        assert outcome.stats()['open_accumulators'] == 2
+        end(first)
+        assert terminals()[correlation(first)] == ('interrupted', True)
+        duplicate_start = len(terminals())
+        end(first)
+        registry.invoke_hook('agent_loop_stopped', session_key=legacy_key)
+        end(turn_id + '-unadmitted')
+        assert len(terminals()) == duplicate_start
+        assert outcome.stats()['open_accumulators'] == 1
+
+        baseline_calls = len(calls)
+        for field, invalid_values in (
+            ('interrupted', (1, 'true', False, None)),
+            ('completed', (0, 'false', True, None)),
+            ('failed', (0, 'false', True, None)),
+        ):
+            for invalid in invalid_values:
+                end(second, dict(clean_status, **{field: invalid}))
+            end(second, {k: v for k, v in clean_status.items() if k != field})
+        for bad_id in ('', '  ', 5, None):
+            end(bad_id)
+        registry.invoke_hook('on_session_end', **clean_status)
+        assert len(calls) == baseline_calls
+        assert outcome.stats()['open_accumulators'] == 1
+        assert correlation(second) not in terminals()
+
+        end(second)
+        assert terminals()[correlation(second)] == ('interrupted', True)
+        assert outcome.stats()['open_accumulators'] == 0
+        assert not reads
+        assert all(fields == ('turn_id',) and status == 'interrupted' for fields, status in calls)
+
+        open_turn(write_failure)
+        saved_append = outcome._append
+        failures = outcome.stats()['write_failed']
+        writes = []
+
+        def unavailable(record):
+            writes.append(record['turn_correlation'])
+            return False
+
+        outcome._append = unavailable
+        try:
+            end(write_failure)
+        finally:
+            outcome._append = saved_append
+        end(write_failure)
+        assert writes == [correlation(write_failure)]
+        assert outcome.stats()['write_failed'] == failures + 1
+        assert outcome.stats()['open_accumulators'] == 0
+        assert correlation(write_failure) not in terminals()
+    finally:
+        outcome.finalize = finalized
+        sys.modules.pop(fixture_origin.__name__, None)
+
+    open_turn(old)
+    registry.invoke_hook('agent_loop_stopped', session_key=legacy_key)
+    assert terminals()[correlation(old)] == ('interrupted', True)
+    assert outcome.stats()['open_accumulators'] == 0
+    return ['same_session_isolated', 'late_and_repeat_ignored', 'explicit_status_and_identity',
+            'unadmitted_ignored', 'content_unread', 'failed_write_closed', 'legacy_stop_retained']
+
+
+report['submits'] = list(report['submits'])
+report['interruption_checks'] = check_interruption_path()
+report['network_attempts'] = list(NETWORK_ATTEMPTS)
 out_path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
 print(json.dumps({'ok': True, 'records': len(records)}))
 '''
@@ -262,19 +384,19 @@ def rehearse(scratch: pathlib.Path, name: str, tree: pathlib.Path, shim: pathlib
                 'JEV_STATE_DIR': str(state_dir), 'JEV_DEPLOYMENT_GENERATION': f'rehearsal-{name}',
                 'JEV_AVAILABLE_ROUTES': 'deepseek_flash,mimo_pro', 'JEV_ALLOWED_PLATFORMS': 'feishu',
                 'JEV_SKIP_COUNTER_PATH': str(log_dir / 'skipped-non-user-turn.json'),
-                'ROUTER_MODE': 'shadow', 'NO_PROXY': '*'})
+                'ROUTER_MODE': 'shadow', 'JEV_DECISION_ENGINE': 'rules', 'NO_PROXY': '*',
+                'HERMES_ENV_PATH': str(scratch / f'{name}-home' / 'rehearsal.env')})
     for key in ('JEV_AUTO_APPROVED', 'JEV_MIN_CONFIDENCE', 'JEV_MIN_MARGIN',
                 'JEV_TIMEOUT_SECONDS', 'JEV_INTERNAL_MARKERS'):
         env.pop(key, None)
     (scratch / f'{name}-home').mkdir(exist_ok=True)
-    proc = subprocess.run([sys.executable, str(scratch / 'rehearse_driver.py'), str(tree),
+    proc = subprocess.run([sys.executable, '-X', 'utf8', '-B', str(scratch / 'rehearse_driver.py'), str(tree),
                            str(log_dir), str(state_dir), str(out), str(shim), turn_id],
                           capture_output=True, text=True, env=env, cwd=str(scratch))
     return {'proc': proc, 'report': json.loads(out.read_text()) if out.exists() else {}}
 
 
-def main():
-    scratch = pathlib.Path(tempfile.mkdtemp(prefix='jev-deployment-rehearsal-'))
+def run_rehearsal(scratch):
     for rel, text in FAKE_HERMES.items():
         target = scratch / 'fake_hermes' / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +422,9 @@ def main():
     chk('A4 the export carries the hardened gate tools',
         (frozen / 'tools' / 'check_outcome_hook_contract.py').is_file())
 
+    utc_days = {time.strftime('%Y-%m-%d', time.gmtime())}
     frozen_run = rehearse(scratch, 'frozen', frozen, shim, 'rehearsal:1')
+    utc_days.add(time.strftime('%Y-%m-%d', time.gmtime()))
     work_run = rehearse(scratch, 'worktree', ROOT, shim, 'rehearsal:2')
     for label, run in (('frozen', frozen_run), ('worktree', work_run)):
         proc = run['proc']
@@ -309,7 +433,7 @@ def main():
 
     rep = frozen_run['report']
     if rep:
-        chk('B1 all five hooks register through the registry',
+        chk('B1 all six hooks register through the registry',
             sorted(rep['registered_hooks']) == sorted(REQUIRED_HOOKS),
             json.dumps(rep['registered_hooks']))
         chk('B2 each hook is registered exactly once',
@@ -343,9 +467,9 @@ def main():
             chk('B10 no content and no raw identifier reached the record',
                 'summarise the last deploy log' not in json.dumps(r)
                 and 'rehearsal:1' not in json.dumps(r) and 'rehearsal-session' not in json.dumps(r))
-        chk('B11 the append-only day file is the only telemetry written',
-            rep['outcome_log_files'] == ['turn-outcome-%s.jsonl'
-                                         % __import__('time').strftime('%Y-%m-%d')],
+        chk('B11 the append-only UTC day file is the only telemetry written',
+            len(rep['outcome_log_files']) == 1
+            and rep['outcome_log_files'][0] in {f'turn-outcome-{day}.jsonl' for day in utc_days},
             json.dumps(rep['outcome_log_files']))
         chk('B12 mode stayed shadow and Auto was never enabled',
             rep['state']['mode'] == 'shadow' and rep['auto_implemented'] is False
@@ -355,6 +479,11 @@ def main():
 
     wrep = work_run['report']
     if rep and wrep:
+        expected = {'same_session_isolated', 'late_and_repeat_ignored', 'explicit_status_and_identity',
+                    'unadmitted_ignored', 'content_unread', 'failed_write_closed', 'legacy_stop_retained'}
+        for label, result in (('frozen', rep), ('worktree', wrep)):
+            chk(f'B14 {label}: interruption routing and fail-closed recovery are covered',
+                set(result['interruption_checks']) == expected, json.dumps(result['interruption_checks']))
         # The two runs use different synthetic turn ids by construction; everything the routing
         # observation hands over must still be identical.
         strip_id = lambda run: [{k: v for k, v in s.items() if k != 'turn_id'}
@@ -397,6 +526,11 @@ def main():
     if FAILS:
         print('FAILED: ' + ', '.join(FAILS))
     return 1 if FAILS else 0
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='jev-deployment-rehearsal-') as scratch:
+        return run_rehearsal(pathlib.Path(scratch))
 
 
 if __name__ == '__main__':

@@ -1137,6 +1137,56 @@ def main():
             and x_aggregate['REJECTED_BY_REASON'] == {'invalid_generation': 1, 'unexpected_field': 1}
             and 'fx-X' not in proc5.stdout and not any(s in proc5.stdout for s in ALL_SENTINELS))
 
+    # A zero-valued normalized bucket is distinct from one that was never supplied.
+    zero = dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0)
+    observed = dict(zero, input_tokens=11, cache_read_tokens=7)
+
+    def record_usage(n, responses):
+        reset()
+        tid = f'fx-Y:{n}'
+        for idx, usage in enumerate(responses, 1):
+            ids = dict(api_request_id=f'call{idx}', api_call_count=idx)
+            plugin._on_pre_api_request(**pre(tid, 'fx-Y', **ids))
+            event = post(tid, 'fx-Y', **ids)
+            event['usage'] = usage
+            plugin._on_post_api_request(**event)
+        plugin._on_post_llm_call(**final(tid, 'fx-Y'))
+        row, = by_corr(tid)
+        return row
+
+    explicit = record_usage(0, [zero])
+    chk('Y1 explicit zero usage stays exact', explicit['attribution_quality'] == 'EXACT_PROSPECTIVE'
+        and explicit['api_prompt_tokens_max_request'] == 0)
+    broken = [None, {}, dict(input_tokens=1), dict(zero, output_tokens=True),
+              dict(zero, input_tokens=-1), dict(zero, cache_read_tokens='32'),
+              dict(zero, cache_write_tokens=float('inf'))]
+    incomplete = [record_usage(i, [usage]) for i, usage in enumerate(broken, 1)]
+    chk('Y2 absent or invalid buckets downgrade attribution without losing successes',
+        all(r['attribution_quality'] == 'PARTIAL_PROSPECTIVE'
+            and r['attribution_quality_reasons'] == ['usage_incomplete']
+            and r['api_success_count'] == 1 and r['api_cache_read_tokens_sum'] == 0 for r in incomplete))
+    mixed = record_usage(10, [observed, None, dict(observed, output_tokens=False)])
+    chk('Y3 preserve valid subtotals and mark the entire turn once',
+        mixed['api_input_tokens_sum'] == 22 and mixed['api_cache_read_tokens_sum'] == 14
+        and mixed['api_success_count'] == 3 and mixed['attribution_quality'] == 'PARTIAL_PROSPECTIVE'
+        and mixed['attribution_quality_reasons'] == ['usage_incomplete'])
+    from tools import outcome_signals
+    summary = outcome_signals._structural_summary(incomplete + [mixed])
+    chk('Y4 incomplete turns have no token quantiles or implied measured zeros',
+        summary.get('usage_incomplete_turns') == len(incomplete) + 1
+        and summary['api_input_tokens_sum'] is None and summary['api_cache_read_tokens_sum'] is None
+        and summary['api_cache_write_tokens_sum'] is None and summary['api_output_tokens_sum'] is None
+        and summary['api_prompt_tokens_max_request'] is None and summary['cache_read_zero_or_unreported_turns'] == 0)
+    zero_summary = outcome_signals._structural_summary([explicit])
+    chk('Y5 explicit normalized zeros still contribute', zero_summary.get('usage_summary_turns') == 1
+        and zero_summary['api_cache_read_tokens_sum']['mean'] == 0)
+    no_response = outcome_signals._structural_summary([dict(explicit, api_success_count=0)])
+    chk('Y6 interruption before a response supplies no usage evidence',
+        no_response.get('no_successful_response_turns') == 1 and no_response['api_prompt_tokens_max_request'] is None)
+    chk('Y7 conflicting interruption markers cannot establish a terminal match',
+        all(outcome_signals._terminal_boundary(row, outcome) == 'terminal_interruption_mismatch'
+            for row in [dict(explicit, terminal_status='interrupted'), dict(explicit, interrupted_observed=True)]))
+
     report()
     return 1 if FAILS else 0
 

@@ -1,10 +1,8 @@
 """Prospective per-turn outcome telemetry.
 
-Status: **deployed and canary-validated.** Production runs generation ``canonical-922bd11``
-(runtime SHA ``922bd11aa3e019059acfc0195bf7dd1b24bc5e9c``) in ``shadow`` with Auto disabled, and a
-real natural human turn produced one routing observation and one matching terminal record.
-Per-turn exact figures start existing only from that generation onwards; historical records do not
-become exact retroactively.
+The six-hook Hermes 1.1.2 candidate has offline evidence only. The earlier
+``canonical-922bd11`` deployment observed one real turn with a matching terminal record.
+Older zero-valued buckets cannot establish whether that usage was reported.
 
 What this module records
 ------------------------
@@ -103,9 +101,9 @@ Attribution quality (closed enum)
                           recorded, but analytics must not treat them as exact
 
 Degradations are a closed list of tokens carried in ``attribution_quality_reasons``:
-``duplicate_hook_event`` (a repeated key was suppressed as a duplicate delivery) and
-``request_identity_saturated`` (key capacity reached, so novelty is no longer provable). No
-free-form string ever enters this field.
+``duplicate_hook_event`` (a repeated key was suppressed as a duplicate delivery),
+``request_identity_saturated`` (key capacity reached), and ``usage_incomplete`` (at least one
+successful response lacks a valid normalized token bucket). No free-form string enters this field.
 
 Request-identity saturation policy
 ----------------------------------
@@ -129,16 +127,16 @@ user-message-arrival → final-response wall time, and **not** model latency.
 
 Terminal semantics
 ------------------
-``post_llm_call`` is the normal completion seam and yields ``completed``. ``agent_loop_stopped``
-yields ``interrupted``, but its payload carries only a session key — so a record is written only
-when exactly one open accumulator matches that key; otherwise nothing is written. An
-``api_request_error`` never declares a turn terminal by itself::
+``post_llm_call`` yields ``completed`` when a reply reaches the output hook. The v1.1.2
+integration uses ``on_session_end`` for explicit interruptions with the same turn ID.
+Only the legacy integration uses a unique session match from ``agent_loop_stopped``.
+An ``api_request_error`` never declares a turn terminal by itself::
 
     MISSING_TERMINAL_IS_SUCCESS = NO
     TERMINAL_STATUS_ENUM = [completed, interrupted]
 
 A turn whose terminal hook is never observed leaves **no record at all**. Missing is missing:
-outcome analytics must compute ``ADMITTED_SHADOW_TURNS - TERMINAL_OUTCOMES`` and keep the gap
+outcome analytics must compute ``ADMITTED_SHADOW_TURNS - MATCHED_TERMINAL_OUTCOMES`` and keep the gap
 visible. An unfinished accumulator may be lost on a gateway restart or crash, and that is a
 MISSING_TERMINAL outcome, never a completed one.
 
@@ -180,7 +178,8 @@ ATTRIBUTION_QUALITIES = (EXACT_PROSPECTIVE, PARTIAL_PROSPECTIVE)
 # Closed enum of degradation tokens. Nothing outside this tuple may ever be recorded.
 REASON_IDENTITY_SATURATED = 'request_identity_saturated'
 REASON_DUPLICATE_HOOK_EVENT = 'duplicate_hook_event'
-DEGRADATION_REASONS = (REASON_IDENTITY_SATURATED, REASON_DUPLICATE_HOOK_EVENT)
+REASON_USAGE_INCOMPLETE = 'usage_incomplete'
+DEGRADATION_REASONS = (REASON_IDENTITY_SATURATED, REASON_DUPLICATE_HOOK_EVENT, REASON_USAGE_INCOMPLETE)
 
 # One accumulator == one turn that reached a routing observation attempt.
 OUTCOME_SCOPE = 'routing_attempt'
@@ -209,8 +208,7 @@ _STOPPED_KEYS = frozenset({'session_key', 'platform'})
 # Normalized usage buckets that may be summed. ``prompt_tokens`` / ``total_tokens`` are
 # provider-independent *derived* properties in Hermes (``agent.usage_pricing.CanonicalUsage``),
 # so they are recomputed here rather than trusted as separate buckets.
-_USAGE_INT_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
-                   'reasoning_tokens')
+_USAGE_INT_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')
 
 _MAX_OPEN = 64                 # bounded in-memory accumulators (oldest unfinished are evicted)
 _MAX_SEEN_ATTEMPTS = 512        # bounded attempt-key set per turn (saturation degrades attribution)
@@ -320,7 +318,6 @@ def start(kwargs: dict, *, platform: str, turn_origin: str, outcome_scope: str =
                 'api_output_tokens_sum': 0,
                 'api_cache_read_tokens_sum': 0,
                 'api_cache_write_tokens_sum': 0,
-                'api_reasoning_tokens_sum': 0,
                 'api_input_tokens_max_request': 0,
                 'api_output_tokens_max_request': 0,
                 'api_cache_read_tokens_max_request': 0,
@@ -478,12 +475,19 @@ def observe_response(kwargs: dict) -> bool:
 
             usage = picked.get('usage')
             usage = usage if isinstance(usage, dict) else {}
-            buckets = {k: _int(usage.get(k)) for k in _USAGE_INT_KEYS}
+            # Keep observed subtotals, even if just one response in a tool loop was incomplete.
+            # Only explicit, normalized, non-negative integers can establish a measured zero.
+            buckets = {}
+            for key in _USAGE_INT_KEYS:
+                value = usage.get(key)
+                if type(value) is not int or value < 0:
+                    _degrade(acc, REASON_USAGE_INCOMPLETE)
+                    value = 0
+                buckets[key] = value
             acc['api_input_tokens_sum'] += buckets['input_tokens']
             acc['api_output_tokens_sum'] += buckets['output_tokens']
             acc['api_cache_read_tokens_sum'] += buckets['cache_read_tokens']
             acc['api_cache_write_tokens_sum'] += buckets['cache_write_tokens']
-            acc['api_reasoning_tokens_sum'] += buckets['reasoning_tokens']
             acc['api_input_tokens_max_request'] = max(acc['api_input_tokens_max_request'],
                                                       buckets['input_tokens'])
             acc['api_output_tokens_max_request'] = max(acc['api_output_tokens_max_request'],
@@ -557,6 +561,8 @@ def finalize(kwargs: dict, status: str = 'completed') -> bool:
                 # Same transition logic as every other observation: a model change first exposed
                 # on the terminal hook must advance the switch count, never bypass it.
                 _note_model(acc, picked.get('model'))
+            if status == 'interrupted':
+                acc['interrupted_observed'] = True
             record = _build_record(acc, status)
             _open.pop(corr, None)                     # cleanup happens whichever way writing goes
         written = _append(record)

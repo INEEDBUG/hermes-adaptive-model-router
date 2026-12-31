@@ -1,8 +1,7 @@
 """Hermes Agent plugin: shadow-only routing observer.
 
 The plugin registers the routing hook ``pre_api_request`` (which fires before an LLM call) plus
-four content-free prospective outcome-telemetry hooks — ``post_api_request``,
-``api_request_error``, ``post_llm_call`` and ``agent_loop_stopped``. On the first call of a turn,
+content-free outcome hooks for responses, errors and terminal events. On the first call of a turn,
 ``pre_api_request`` builds a minimal Routing Dossier from the current user message, hands it to a
 background worker, opens a per-turn outcome accumulator for an admitted human turn, and returns.
 Everything the outcome hooks record is structural execution fact; see :mod:`router.outcome`.
@@ -277,8 +276,30 @@ def _on_post_llm_call(**kwargs):
     return None
 
 
+def _on_session_end(**kwargs):
+    try:
+        if (kwargs.get('interrupted') is not True or kwargs.get('completed') is not False
+                or kwargs.get('failed') is not False):
+            return None
+        turn_id = kwargs.get('turn_id')
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            return None
+
+        from router import outcome
+
+        outcome.finalize({'turn_id': turn_id}, 'interrupted')
+    except Exception:
+        pass
+    return None
+
+
 def _on_agent_loop_stopped(**kwargs):
     try:
+        # The newer gateway has an exact per-turn terminal hook. Its old stop
+        # notice carries a reusable route key and may arrive during a later turn.
+        if hasattr(sys.modules.get('agent.turn_origin'), 'feishu_admission_receipt'):
+            return None
+
         from router import outcome
 
         outcome.interrupted(kwargs)
@@ -293,6 +314,7 @@ def register(ctx) -> None:
     ctx.register_hook('api_request_error', _on_api_request_error)
     ctx.register_hook('post_llm_call', _on_post_llm_call)
     ctx.register_hook('agent_loop_stopped', _on_agent_loop_stopped)
+    ctx.register_hook('on_session_end', _on_session_end)
     try:
         import logging
 

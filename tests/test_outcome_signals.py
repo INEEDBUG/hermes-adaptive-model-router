@@ -336,8 +336,9 @@ def main():
         out['RELIABLE_POST_TURN_HOOK_AVAILABLE'] == 'PARTIAL')
     chk('H2 hook audit records when each hook fires and its risk',
         all(h.get('when_fires') and h.get('risk') for h in out['HOOK_AUDIT']['HOOKS']))
-    chk('H3 an unconfirmed plugin hook is reported as documented, not verified',
-        any(h['hook'] == 'on_session_end' and h['exists'] == 'DOCUMENTED'
+    chk('H3 turn-end evidence is limited to the pinned upstream source',
+        any(h['hook'] == 'on_session_end' and h['exists'] == 'SOURCE_V1_1_2'
+            and 'source evidence only' in h['risk']
             for h in out['HOOK_AUDIT']['HOOKS']))
     chk('H4 prospective telemetry is required', out['PROSPECTIVE_OUTCOME_TELEMETRY_REQUIRED'] == 'YES')
     chk('H5 struggle vector carries attribution quality',
