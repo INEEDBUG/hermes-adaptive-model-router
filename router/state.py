@@ -26,6 +26,7 @@ path in this release.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import time
@@ -75,21 +76,33 @@ def _approved() -> bool:
     return v in _APPROVED_VALUES
 
 
+def _timestamp(value) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
 def resolve(now: float | None = None) -> dict:
     """Return ``{'mode', 'source', 'reason'}`` with ``mode`` in ``off|shadow|auto``.
 
     Any error while resolving is treated as ``off``.
     """
-    now = time.time() if now is None else float(now)
+    now = time.time() if now is None else now
     d = state_dir()
     kill = d / KILL_NAME
 
     # 1) kill sentinel (including a failed stat) -> off
     try:
-        if kill.exists():
-            return {'mode': 'off', 'source': 'kill_file', 'reason': 'KILL sentinel present'}
+        kill.lstat()
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         return {'mode': 'off', 'source': 'error', 'reason': f'KILL stat failed: {type(exc).__name__}'}
+    else:
+        return {'mode': 'off', 'source': 'kill_file', 'reason': 'KILL sentinel present'}
 
     # 2) state file missing / unreadable / corrupt -> off
     try:
@@ -124,11 +137,11 @@ def resolve(now: float | None = None) -> dict:
         if not _approved():
             return {'mode': 'shadow', 'source': 'approval', 'reason': 'auto not approved (JEV_AUTO_APPROVED unset)'}
         until = data.get('auto_until')
-        if not isinstance(until, (int, float)) or isinstance(until, bool) or float(until) <= now:
+        if not _timestamp(now) or not _timestamp(until) or until <= now:
             return {'mode': 'shadow', 'source': 'expiry', 'reason': 'auto_until missing or expired'}
         hb = data.get('heartbeat')
-        if not isinstance(hb, (int, float)) or isinstance(hb, bool) or (now - float(hb)) > HEARTBEAT_MAX_AGE_SECONDS:
-            return {'mode': 'shadow', 'source': 'heartbeat', 'reason': 'heartbeat stale'}
+        if not _timestamp(hb) or not 0 <= now - hb <= HEARTBEAT_MAX_AGE_SECONDS:
+            return {'mode': 'shadow', 'source': 'heartbeat', 'reason': 'heartbeat stale or invalid'}
         return {'mode': 'auto', 'source': 'file', 'reason': 'ok'}
 
     return {'mode': mode, 'source': 'file', 'reason': 'ok'}

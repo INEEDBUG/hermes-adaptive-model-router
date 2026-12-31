@@ -38,6 +38,9 @@ jobs:
       - name: kill-switch resolver tests
         run: python3 tests/test_state.py
 
+      - name: synthetic session isolation and kill under load (offline)
+        run: python3 tests/test_turn_scope.py
+
       - name: human-turn provenance boundary (dual gate, concurrency, telemetry)
         run: python3 tests/test_turn_boundary.py
 
@@ -113,8 +116,12 @@ jobs:
             /agent/conversation_loop.py
             /agent/turn_api_request.py
             /gateway/run_turn_runner.py
+            /gateway/session_cli_turn.py
             /gateway/session_authority.py
             /hermes_cli/oneshot.py
 
       - name: Verify patch and native admission against Hermes v1.1.2 (offline)
         run: python3 tests/test_origin_112.py --hermes-root upstream-112
+
+      - name: Verify upstream one-turn runtime with fixture providers (offline)
+        run: python3 tests/test_one_turn_runtime_112.py --hermes-root upstream-112

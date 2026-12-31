@@ -1,10 +1,57 @@
 # Auto routing design (not enabled)
 
-This document specifies how automatic switching *would* work. Nothing here is
-implemented in this release, and enabling it requires an explicit approval flag that
-the code itself checks.
+**Decision for the v1.1.2 maintenance branch — keep automatic routing off.**
+The observer has no switching authority. The state reader checks operator intent,
+but `AUTO_IMPLEMENTED` remains false even with a valid approval, lease and heartbeat.
+The experiments below are isolated from the gateway.
 
-## Eligibility precondition: human-turn provenance
+## What has been verified on v1.1.2
+
+| Requirement | Evidence | Still needed before a limited trial |
+|---|---|---|
+| G0 / G0b | The origin suite applies the [version-specific patch](../patches/hermes-v1.1.2-turn-origin.patch) to the pinned sources. It checks that only live, verified Feishu text qualifies. | Run the integration checker on each deployment after upgrades. |
+| G1 | The [200-case timing comparison](async-review.md) measures simulated agreement. It gives no credit to a correction after the decision. | Evaluate consecutive real human turns on the same generation and engine, actual route availability, context, prompt cache and outcomes. A routing dossier's length cannot stand in for conversation context. |
+| G2 | The resolver rejects non-finite clocks, expired leases, stale or future heartbeats and unreadable stop markers. An isolated breaker exercise simulates two consecutive failures. | Verify the live breaker and heartbeat producer, approval and bounded lease. The failure count in the fixture is illustrative. |
+| G3 | The [concurrency rehearsal](../tools/rehearse_turn_scope.py) covers contention, interruption, cancellation, cooldown, stale restore attempts and KILL under load. [Upstream runtime checks](../tests/test_one_turn_runtime_112.py) isolate native per-admission overrides. | Exercise the complete Feishu path with validated providers, session persistence, agent eviction, interruption, fallback and recovery on restart. |
+| G4 | No execution changes. | Separate operator approval for a time-limited window after the preceding checks. |
+
+### Native execution boundary
+
+The pinned [turn runner](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/gateway/run_turn_runner.py#L1675-L1724)
+already resolves a [one-turn override](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/gateway/session_cli_turn.py#L145-L189)
+before building the agent. Its CLI scope is bound to a specific admission.
+This does not give an observer a Feishu override. The observer receives an already
+assembled request. A future bridge must preserve explicit operator choices, bind
+one authenticated message before agent construction and reject batches, replay
+and uncertain origins. Never turn a stored message field into approval.
+
+The pinned resolver copies the runtime before replacing the provider. It can carry
+the original `max_tokens` into the new runtime. Check target limits and the provider
+actually used after fallback. The runner's local-viewer cleanup is conditional.
+Verify the following turn, cached agent and persisted session independently.
+
+### Repeat the offline checks
+
+Use Python 3.11 or newer and a clean checkout of Hermes Agent at
+`d8778557d325ba4ad5c7da02ec9717c7e7b72e66` for the last two commands.
+
+```sh
+python3 tests/test_state.py
+python3 tests/test_turn_scope.py
+python3 tools/rehearse_turn_scope.py
+python3 tests/test_origin_112.py --hermes-root "$HERMES_SRC"
+python3 tests/test_one_turn_runtime_112.py --hermes-root "$HERMES_SRC"
+```
+
+The rehearsal uses synthetic route labels and temporary state. The upstream tests
+use stubbed provider resolution. A simulated Feishu source runs the pinned turn
+runner up to agent construction. A manually injected override selects a different
+provider for one admission. The next admission resolves the baseline again.
+This stops before actual agent creation, caching or a provider call. It does not
+connect the Feishu receipt to an override. The remaining sections preserve the
+original design.
+
+## Original v0.21.5 design and eligibility precondition
 
 Any future automatic behaviour inherits the eligibility gates the shadow observer already
 applies, evaluated before a Routing Dossier is built:
@@ -173,7 +220,7 @@ assuming a provider exists is exactly how an unvalidated route reaches productio
 
 Failure to satisfy any gate keeps the router in shadow mode.
 
-**Gate status (2026-10-06).** G0 passes (shadow only) and G0b passes (the provenance drift
+**Historical v0.21.5 gate status (2026-10-06).** G0 passes (shadow only) and G0b passes (the provenance drift
 check exits `0`). G1 is **INSUFFICIENT**: a content-free snapshot of real human-origin
 traffic is published in `docs/g1-shadow-evidence-2026-10-06.md`, but that sample cannot yet
 evaluate the rule above — 7 sampled days with an uneven day distribution, no longitudinal

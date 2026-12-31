@@ -17,11 +17,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-TEST_DIR = os.path.join(tempfile.gettempdir(), 'jev_state_test')
+_scratch = tempfile.TemporaryDirectory(prefix='router-state-')
+TEST_DIR = os.path.join(_scratch.name, 'state')
+os.environ['HERMES_HOME'] = _scratch.name
+os.environ['HERMES_ENV_PATH'] = os.path.join(_scratch.name, '.env')
 os.environ['JEV_STATE_DIR'] = TEST_DIR
 os.environ.pop('JEV_AUTO_APPROVED', None)
 
@@ -187,6 +191,28 @@ p = subprocess.run([sys.executable, str(initialiser)], capture_output=True, text
 chk('25 after deleting the sentinel, initialisation succeeds again',
     p.returncode == 0 and state.resolve(now)['mode'] == 'shadow', f'rc={p.returncode}')
 
+reset()
+os.environ['JEV_AUTO_APPROVED'] = 'yes'
+for i, (field, invalid) in enumerate([
+    ('heartbeat', now + 1), ('heartbeat', float('nan')), ('heartbeat', float('inf')),
+    ('auto_until', float('nan')), ('auto_until', float('inf')),
+    ('heartbeat', True), ('auto_until', 10 ** 400),
+], 26):
+    fields = {'heartbeat': now, 'auto_until': now + 600, field: invalid}
+    state.write_state('auto', **fields)
+    try:
+        mode = state.resolve(now)['mode']
+    except OverflowError:
+        mode = 'exception'
+    chk(f'{i} invalid {field} -> shadow', mode == 'shadow', mode)
+
+state.write_state('auto', heartbeat=now - 120, auto_until=now + 1)
+chk('33 exact freshness boundary with live lease', state.resolve(now)['mode'] == 'auto')
+with patch.object(pathlib.Path, 'lstat', side_effect=PermissionError):
+    chk('34 unreadable KILL must not allow auto', state.resolve(now)['mode'] == 'off')
+chk('35 invalid clock must not allow auto', state.resolve(float('nan'))['mode'] != 'auto')
+
+_scratch.cleanup()
 fails = [n for n, ok in R if not ok]
 print(f"\ntotal {len(R)} checks, failed {len(fails)}: {fails}")
 sys.exit(1 if fails else 0)
