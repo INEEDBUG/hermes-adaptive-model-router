@@ -39,6 +39,23 @@ retained the original pair. Both incremental and absolute updates showed this
 behavior. These are billing fields. A real resume test must establish which
 route actually executes. Never rewrite billing history to force a preferred route.
 
+Three different decisions are easy to conflate on v1.1.2.
+
+1. Billing records show the provider attributed to a call. Verifying which
+   endpoint handled it requires separate transport evidence.
+2. The [resume projection](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/persistence/gateway/routing.py#L201-L237)
+   used by the CLI and TUI prefers a stored model and provider pair. In a temporary database reopened
+   after the first accounted call, an explicit pair survived. A missing config
+   inherited the billed pair. A legacy nested provider without a model could
+   pair that provider with the billed model.
+3. The [ordinary gateway resolver](https://github.com/NousResearch/hermes-agent/blob/d8778557d325ba4ad5c7da02ec9717c7e7b72e66/gateway/run_turn_prepare.py#L288-L399)
+   checks the session override, channel and default configuration. With fixture
+   credentials and no channel override, a fresh runner recovered an explicit
+   session selection. When its provider was unavailable the runner used the
+   default or its fallback and retained the stored selection. These checks
+   exercised resolution only. The resume projection alone cannot establish
+   what a Feishu turn will send.
+
 Before a live trial, compare a new session and an established one. Exercise
 primary rejection, fallback, cancellation and resumed turns. Check the actual
 provider at the transport boundary and verify that restoring the primary works.
