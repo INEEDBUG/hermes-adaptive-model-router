@@ -121,6 +121,27 @@ candidates for an experimental quality proxy, not a substitute for ground truth.
 
 ## Tooling
 
+### Checking multi-turn evidence
+
+Run `tools/routing_quality.py --generation <generation> --engine deepseek_flash --longitudinal`
+against the intended read-only logs and session database. A Feishu user observation
+must be in shadow mode and have a matching Feishu or Lark session. The tool
+excludes duplicate turn IDs within the selected generation and engine. Invalid
+day labels do not count as sample days and suppress the concentration estimate.
+
+The transition matrix compares adjacent observed attempts within one session.
+Missing attempts can leave gaps. A duplicate, a missing or invalid timestamp, a
+timestamp without a time zone, or two timestamps for the same instant excludes
+that session from the matrix. Check `UNORDERED_SESSIONS` and
+`DUPLICATE_SHADOW_ROWS_EXCLUDED` alongside the pair count.
+
+`LONGITUDINAL_SAMPLE=AVAILABLE` requires at least five orderable sessions,
+including one with at least three attempts. It means this report can describe
+sequences. It gives no approval to change routes and says nothing about answers
+from an alternative provider.
+
+### Report isolation
+
 `tools/routing_quality.py` produces these aggregates: read only, offline, generation aware,
 refusing to mix generations, never writing into a deployment path, and emitting no prompt,
 dossier, turn identifier, session identifier or tool argument. `tests/test_routing_quality.py`

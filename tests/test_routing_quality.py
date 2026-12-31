@@ -378,6 +378,55 @@ def main():
     chk('H12 the mixed generation also blocks unscoped JEV outcome correlation',
         jev_outcome.get('OUTCOME_CORRELATION', {}).get('status') == 'WITHHELD_ENGINE_COVERAGE')
 
+    # The longitudinal threshold is a session length, not its histogram frequency.
+    db = sqlite3.connect(state / 'state.db')
+    db.executemany('INSERT INTO sessions VALUES (?,?)',
+                   [(f'chain{i}', 'feishu' if i else 'lark') for i in range(5)] + [('wrong', 'telegram')])
+    db.commit()
+    db.close()
+    timeline = tmp / 'timeline'
+    timeline.mkdir()
+    timeline_file = timeline / 'shadow-2026-10-05.jsonl'
+
+    def turn(sid, n, **kw):
+        kw.setdefault('timestamp', f'2026-10-05T10:{n:02d}:00Z')
+        return rec(f'{sid}:{n}', route='deepseek_flash', conf=.89, p_ds=.89, p_mimo=.11,
+                   would='deepseek_flash' if n == 0 else 'mimo_pro', **kw)
+
+    def observe(rows):
+        timeline_file.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        p = run_tool(tool_env, '--generation', CANON, '--longitudinal', *common,
+                     '--log-dir', str(timeline))
+        assert p.returncode == 0, p.stderr
+        assert 'chain0' not in p.stdout
+        return json.loads(p.stdout)['COHORT']
+
+    singles = [turn(f'chain{i}', 0) for i in range(5)]
+    one = observe(singles)
+    chk('I1 five single-turn sessions have no longitudinal sample',
+        one['CONSECUTIVE_TURN_PAIRS'] == 0 and one['LONGITUDINAL_SAMPLE'] == 'INSUFFICIENT')
+    varied = observe([turn(f'chain{i}', n) for i in range(5) for n in range(i + 1)])
+    chk('I2 five different session lengths yield ten observed pairs',
+        varied['CONSECUTIVE_TURN_PAIRS'] == 10 and varied['LONGITUDINAL_SAMPLE'] == 'AVAILABLE')
+    invalid = observe(singles + [turn('chain0', 1, timestamp='2026-10-05T11:00:00+01:00'),
+                                 turn('chain1', 1, timestamp='2026-10-05T10:01:00'),
+                                 turn('chain2', 1, timestamp='2026-02-30T10:01:00Z'),
+                                 turn('chain3', 1), turn('chain3', 1), turn('chain3', 2),
+                                 turn('wrong', 1), turn('chain0', 2, mode='off')])
+    chk('I3 ties, invalid dates and duplicate turns never create pairs or bridge gaps',
+        invalid['CONSECUTIVE_TURN_PAIRS'] == 0 and invalid['LONGITUDINAL_SAMPLE'] == 'INSUFFICIENT'
+        and invalid.get('UNORDERED_SESSIONS') == 4)
+    chk('I4 require corroborating session source, shadow mode and unique per-engine decisions',
+        invalid['HUMAN_TURNS'] == 9 and invalid.get('DUPLICATE_SHADOW_ROWS_EXCLUDED') == 2)
+    offsets = observe([turn('chain0', 0), turn('chain0', 1, timestamp='2026-10-05T10:59:00+01:00')])
+    chk('I5 compare instants across offsets',
+        offsets['POLICY_ROUTE_TRANSITION_MATRIX'] == {'mimo_pro -> deepseek_flash': 1})
+    timeline_file = timeline / 'shadow-2026-02-30.jsonl'
+    days = observe([turn('chain1', 1)])
+    chk('I6 invalid day labels do not add sampling days or suggest even coverage',
+        days.get('SAMPLE_DAYS') == 1 and days.get('UNDATED_TURNS') == 1
+        and days.get('DAY_CONCENTRATION') is None)
+
     shutil.rmtree(tmp, ignore_errors=True)
 
     failed = [n for n, ok, _ in R if not ok]

@@ -104,6 +104,16 @@ def classify(rec: dict, sources: dict) -> str:
     return f'excluded_source:{src}' if src in _NON_MESSAGING_SOURCES else 'excluded_source:other'
 
 
+def is_feishu_shadow(rec: dict, sources: dict) -> bool:
+    """Require the session store to corroborate the recorded human Feishu source."""
+    if (rec.get('platform'), rec.get('turn_origin'), rec.get('mode')) != ('feishu', 'user', 'shadow'):
+        return False
+    if classify(rec, sources) != 'real':
+        return False
+    session, sep, turn = rec['turn_id'].partition(':')
+    return bool(session and sep and turn.strip() and sources.get(session) in ('feishu', 'lark'))
+
+
 def pct(vals: list, q: float):
     if not vals:
         return None

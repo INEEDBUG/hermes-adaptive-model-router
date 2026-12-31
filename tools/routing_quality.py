@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import glob
 import hashlib
 import importlib.util
@@ -73,7 +74,10 @@ def load_records(logdir: pathlib.Path):
     recs = []
     for p in sorted(logdir.glob("shadow-*.jsonl")):
         day = p.stem.removeprefix("shadow-")
-        day = day if _DAY_LABEL.fullmatch(day) else "unknown"
+        try:
+            day = datetime.date.fromisoformat(day).isoformat() if _DAY_LABEL.fullmatch(day) else "unknown"
+        except ValueError:
+            day = "unknown"
         for line in p.read_text(errors="replace").splitlines():
             if not line.strip():
                 continue
@@ -119,10 +123,6 @@ def decision_of(rec):
         probs["mimo_pro"] = rec["p_mimo"]
     return {"ok": bool(rec.get("success")), "confidence": rec.get("confidence") or 0.0,
             "probabilities": probs, "choice": choice, "error": rec.get("error")}
-
-
-def _hash_id(value) -> str:
-    return hashlib.sha256(str(value or "").encode()).hexdigest()[:12]
 
 
 def session_key(rec: dict) -> str:
@@ -228,14 +228,14 @@ def _model_label(rec, engine):
 def cohort(recs, generation, sources, shadow_stats, engine="jev"):
     """Use real human turns from exactly one deployment generation and one engine."""
     out = []
-    for r in recs:
-        if shadow_stats.generation_of(r) != generation or shadow_stats.decision_engine(r) != engine:
-            continue
-        if r.get("platform") != "feishu" or r.get("turn_origin") != "user":
-            continue
-        if shadow_stats.classify(r, sources).startswith("excluded"):
+    selected = [r for r in recs if shadow_stats.generation_of(r) == generation
+                and shadow_stats.decision_engine(r) == engine]
+    counts = collections.Counter(r["turn_id"] for r in selected if isinstance(r.get("turn_id"), str))
+    for r in selected:
+        if not shadow_stats.is_feishu_shadow(r, sources):
             continue
         row = dict(r)
+        row["_duplicate"] = counts[r["turn_id"]] > 1
         expected = _SCORE_KINDS[engine]
         score_compatible = row.get("score_kind", expected) == expected
         for field in ("confidence", "p_deepseek", "p_mimo"):
@@ -249,6 +249,8 @@ def cohort(recs, generation, sources, shadow_stats, engine="jev"):
 def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sensitivity,
             with_features, with_longitudinal, engine="jev"):
     score_kind = _SCORE_KINDS[engine]
+    duplicates = [r for r in rows if r.get("_duplicate")]
+    rows = [r for r in rows if not r.get("_duplicate")]
     attempts = [r for r in rows if r.get("route") != _PRIVACY_FALLBACK]
     succeeded = [r for r in attempts if r.get("success") is True and r.get("route") in _ROUTE_LABELS]
     scored = [r for r in succeeded if r.get("score_kind", score_kind) == score_kind]
@@ -259,17 +261,20 @@ def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sen
     models = dict(collections.Counter(_model_label(r, engine) for r in attempts))
     latency = {"n": len(lat), "mean": round(statistics.fmean(lat), 1) if lat else None, **quantiles(lat)}
 
+    days = collections.Counter(r["_day"] for r in rows)
+    undated = days.pop("unknown", 0)
     res = {
         "GENERATION": generation,
         "DECISION_ENGINE": engine,
         "SCORE_KIND": score_kind,
         "HUMAN_TURNS": len(rows),
+        "DUPLICATE_SHADOW_ROWS_EXCLUDED": len(duplicates),
         "DECISION_ATTEMPTS": len(attempts),
         "PRIVACY_FALLBACKS": len(rows) - len(attempts),
-        "SAMPLE_DAYS": len({r["_day"] for r in rows}),
-        "DAYS": sorted({r["_day"] for r in rows}),
-        "DAY_CONCENTRATION": (round(max(collections.Counter(r["_day"] for r in rows).values()) / len(rows), 4)
-                              if rows else None),
+        "SAMPLE_DAYS": len(days),
+        "DAYS": sorted(days),
+        "UNDATED_TURNS": undated,
+        "DAY_CONCENTRATION": round(max(days.values()) / len(rows), 4) if rows and not undated else None,
         "SUCCESSFUL_DECISIONS": len(succeeded),
         "DECISION_TIMEOUTS": timeouts,
         "DECISION_ERRORS": errors,
@@ -343,7 +348,7 @@ def analyse(rows, policy, conf_threshold, margin_threshold, generation, with_sen
         res["TASK_FEATURE_MULTILABEL"] = True
 
     if with_longitudinal:
-        res.update(longitudinal(attempts))
+        res.update(longitudinal(attempts, {session_key(r) for r in duplicates}))
 
     res["QUALITY_GROUND_TRUTH_AVAILABLE"] = "NO"
     res["QUALITY_GROUND_TRUTH_NOTE"] = ("confidence, margin, task features and would_execute are model "
@@ -409,17 +414,30 @@ def feature_breakdown(succ):
     return out
 
 
-def longitudinal(rows):
-    """Per-session content-free aggregates. Identifiers are hashed and never emitted."""
+def longitudinal(rows, ambiguous_sessions=()):
+    """Only compare ordered, observed attempts. Never emit identifiers or timestamps."""
     sess = collections.defaultdict(list)
+    unordered = set(ambiguous_sessions)
     for r in rows:
-        sess[_hash_id(session_key(r))].append(r)
+        sid = session_key(r)
+        stamp = r.get("timestamp")
+        try:
+            instant = datetime.datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+        except ValueError:
+            instant = None
+        if instant is None or instant.tzinfo is None:
+            unordered.add(sid)
+        sess[sid].append((instant, r))
     sizes = collections.Counter(len(v) for v in sess.values())
     trans = collections.Counter()
     conf_d, margin_d = [], []
     flips = pairs = 0
-    for _, rs in sess.items():
-        rs = sorted(rs, key=lambda r: str(r.get("timestamp") or ""))
+    ordered_lengths = []
+    for sid, observations in sess.items():
+        if sid in unordered or len({t for t, _ in observations}) != len(observations):
+            continue
+        ordered_lengths.append(len(observations))
+        rs = [r for _, r in sorted(observations, key=lambda item: item[0])]
         for a, b in zip(rs, rs[1:]):
             pairs += 1
             pa, pb = a.get("would_execute") or "null", b.get("would_execute") or "null"
@@ -433,14 +451,17 @@ def longitudinal(rows):
                 margin_d.append(abs(ma - mb))
     return {
         "SESSIONS_OBSERVED": len(sess),
+        "UNORDERED_SESSIONS": len(sess) - len(ordered_lengths),
         "TURNS_PER_SESSION_DISTRIBUTION": {str(k): v for k, v in sorted(sizes.items())},
         "CONSECUTIVE_TURN_PAIRS": pairs,
         "POLICY_ROUTE_TRANSITION_MATRIX": dict(trans),
         "POLICY_ROUTE_FLIP_RATE": round(flips / pairs, 4) if pairs else None,
         "CONFIDENCE_VOLATILITY_MEDIAN": quantiles(conf_d)["p50"],
         "MARGIN_VOLATILITY_MEDIAN": quantiles(margin_d)["p50"],
-        "LONGITUDINAL_SAMPLE": "INSUFFICIENT" if (len(sess) < 5 or max(sizes.values(), default=0) < 3) else "AVAILABLE",
-        "LONGITUDINAL_NOTE": "sequences cover observed decision attempts within one generation and engine",
+        "LONGITUDINAL_SAMPLE": ("AVAILABLE" if len(ordered_lengths) >= 5 and max(ordered_lengths) >= 3
+                                else "INSUFFICIENT"),
+        "LONGITUDINAL_NOTE": "Ordered observed attempts only. Missing turns are possible. Availability "
+                             "does not establish routing readiness.",
     }
 
 
